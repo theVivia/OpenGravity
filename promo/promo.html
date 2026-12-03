@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'">
+<title>OpenGravity (Hachimi) Promo</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  width: 1920px; height: 1080px; overflow: hidden; background: #05040c; color: #f5f0ff;
+  font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+#stage { position: relative; width: 1920px; height: 1080px; overflow: hidden; }
+
+/* Flowing aurora */
+.ribbon { position: absolute; border-radius: 50%; filter: blur(95px); mix-blend-mode: screen; will-change: transform; }
+#r1 { width: 1600px; height: 540px; background: linear-gradient(100deg, #6d28d9, #3b82f6 35%, #06b6d4 65%, #10b981); opacity: .62; }
+#r2 { width: 1350px; height: 500px; background: linear-gradient(100deg, #ec4899, #a855f7 45%, #6366f1); opacity: .55; }
+#r3 { width: 1150px; height: 430px; background: linear-gradient(100deg, #f59e0b, #f43f5e 45%, #8b5cf6); opacity: .42; }
+#grid {
+  position: absolute; inset: -200px;
+  background-image: linear-gradient(rgba(255,255,255,.035) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.035) 1px, transparent 1px);
+  background-size: 64px 64px;
+}
+#vignette { position: absolute; inset: 0; background: radial-gradient(ellipse at center, transparent 35%, rgba(3,2,10,.88) 100%); }
+#portrait { position: absolute; right: -80px; bottom: -40px; height: 1120px; opacity: 0; }
+
+.scene { position: absolute; inset: 0; opacity: 0; }
+.prism {
+  background: linear-gradient(110deg, #f0abfc, #a78bfa 30%, #38bdf8 62%, #5eead4);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.glass {
+  background: rgba(16, 14, 32, .66); border: 1px solid rgba(220, 200, 255, .28); border-radius: 28px;
+  backdrop-filter: blur(26px) saturate(150%);
+  box-shadow: 0 40px 120px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.12);
+}
+.kicker { font-size: 26px; letter-spacing: .32em; color: #c4b5fd; font-weight: 600; text-transform: uppercase; }
+.headline { font-size: 84px; font-weight: 800; line-height: 1.12; letter-spacing: -.01em; }
+.sub { font-size: 30px; color: #cfc6e8; line-height: 1.5; }
+
+/* Scene 1 — intro */
+#s1 .col { position: absolute; left: 0; right: 0; top: 230px; display: flex; flex-direction: column; align-items: center; }
+#s1-halo {
+  position: absolute; top: -70px; width: 380px; height: 380px; border-radius: 50%;
+  background: conic-gradient(from 0deg, #f0abfc, #a78bfa, #38bdf8, #5eead4, #fbbf24, #f0abfc);
+  filter: blur(46px); opacity: .75;
+}
+#s1-logo { position: relative; width: 240px; height: 240px; border-radius: 56px; box-shadow: 0 30px 90px rgba(167,139,250,.55); }
+#s1-title { margin-top: 56px; font-size: 150px; font-weight: 800; letter-spacing: -.02em; line-height: 1; }
+#s1-title span { display: inline-block; }
+#s1-sub { margin-top: 34px; font-size: 36px; color: #ddd3f7; letter-spacing: .04em; }
+
+/* Scene 2 — kernel */
+#s2-left { position: absolute; left: 150px; top: 270px; width: 760px; }
+#s2-left .headline { margin-top: 26px; }
+#s2-left .sub { margin-top: 34px; }
+#s2-term { position: absolute; left: 960px; top: 230px; width: 820px; height: 560px; padding: 0; overflow: hidden; }
+.term-bar { height: 58px; display: flex; align-items: center; gap: 12px; padding: 0 24px; border-bottom: 1px solid rgba(255,255,255,.1); }
+.term-bar i { width: 15px; height: 15px; border-radius: 50%; display: block; }
+.term-bar span { margin-left: 14px; font-size: 20px; color: #a79fc4; }
+.term-body { padding: 34px 38px; font: 28px/1.85 "Cascadia Code", Consolas, monospace; }
+.term-line { white-space: pre; }
+.term-line .ps { color: #7dd3fc; }
+.term-line.ok { color: #6ee7b7; }
+.caret { display: inline-block; width: 14px; height: 30px; background: #e9ddff; vertical-align: -5px; margin-left: 3px; }
+
+/* Shared screenshot frame */
+.shot-wrap { position: absolute; transform-style: preserve-3d; }
+.shot { display: block; width: 100%; border-radius: 22px; border: 1px solid rgba(220,200,255,.32); box-shadow: 0 50px 140px rgba(0,0,0,.7), 0 0 0 1px rgba(255,255,255,.05); }
+.scene-title { position: absolute; left: 0; right: 0; text-align: center; }
+.scene-title .headline { font-size: 64px; }
+.callout {
+  position: absolute; padding: 16px 26px; font-size: 28px; font-weight: 650; white-space: nowrap;
+  border-radius: 999px; background: rgba(18,15,36,.86); border: 1px solid rgba(220,200,255,.4);
+  backdrop-filter: blur(16px); box-shadow: 0 18px 50px rgba(0,0,0,.5);
+}
+.callout b { color: #5eead4; margin-right: 10px; }
+
+/* Scene 3 */
+#s3 .scene-title { top: 64px; }
+#s3-shot { left: 330px; top: 220px; width: 1260px; }
+#c31 { left: 150px; top: 330px; }
+#c32 { left: 1430px; top: 300px; }
+#c33 { left: 120px; top: 760px; }
+#c34 { left: 1430px; top: 600px; }
+/* Masks over the real screenshot: replace internal test session titles with showcase titles */
+.mask { position: absolute; overflow: hidden; background: rgba(13, 17, 42, .94); color: #ddd8ec; }
+#m-list { left: 4.0%; top: 23.4%; width: 15.6%; height: 27.0%; }
+#m-list div { height: 4.36%; display: flex; align-items: center; gap: 6px; padding: 0 8px; font-size: 10.5px; white-space: nowrap; border-radius: 6px; margin: 0 1px; }
+#m-list div { height: 32.6px; }
+#m-list div::before { content: "✦"; color: #d4c4ff; font-size: 7px; }
+#m-list div.sel { background: linear-gradient(135deg, rgba(167,139,250,.32), rgba(56,189,248,.2)); border: 1px solid rgba(212,196,255,.3); color: #fff; }
+#m-search { left: 40.6%; top: 1.6%; width: 18.2%; height: 2.3%; display: flex; align-items: center; font-size: 10px; padding-left: 4px; background: rgba(20, 30, 58, .98); }
+#m-bubble { left: 68.4%; top: 8.4%; width: 21.5%; height: 5.5%; display: flex; align-items: center; justify-content: center; font-size: 11px; border-radius: 12px; background: rgba(46, 52, 110, .98); border: 1px solid rgba(220,200,255,.35); color: #fff; }
+#m-reply { left: 30.9%; top: 24.4%; width: 58.9%; height: 5.9%; display: flex; align-items: center; padding-left: 12px; font-size: 11px; border-radius: 10px; background: rgba(14, 26, 44, .98); color: #f2eeff; }
+
+/* Scene 4 — quota */
+#s4-card { position: absolute; left: 150px; top: 200px; width: 900px; padding: 46px 54px; }
+#s4-card h3 { font-size: 34px; font-weight: 750; display: flex; align-items: center; gap: 16px; }
+#s4-card h3 em { font-style: normal; font-size: 20px; padding: 6px 14px; border-radius: 99px; background: rgba(94,234,212,.16); color: #5eead4; border: 1px solid rgba(94,234,212,.45); }
+.q-group { margin-top: 34px; font-size: 22px; font-weight: 700; color: #f1ecff; letter-spacing: .02em; }
+.q-row { margin-top: 18px; }
+.q-head { display: flex; justify-content: space-between; font-size: 26px; color: #b9b1d4; }
+.q-head strong { color: #fff; font-variant-numeric: tabular-nums; font-size: 30px; }
+.q-bar { margin-top: 10px; height: 12px; border-radius: 99px; background: rgba(255,255,255,.09); overflow: hidden; }
+.q-bar i { display: block; height: 100%; border-radius: 99px; width: 0; }
+.q-bar i.mid { background: linear-gradient(90deg, #fbbf24, #fb923c); }
+.q-bar i.high { background: linear-gradient(90deg, #34d399, #2dd4bf); }
+.q-reset { margin-top: 6px; font-size: 19px; color: #8f87ab; }
+#s4-right { position: absolute; left: 1140px; top: 290px; width: 660px; }
+#s4-zero { font-size: 250px; font-weight: 850; line-height: .95; letter-spacing: -.04em; }
+#s4-zero small { font-size: 80px; letter-spacing: 0; margin-left: 12px; }
+#s4-right .sub { margin-top: 30px; }
+.cmd-pill { display: inline-block; margin-top: 34px; padding: 14px 24px; border-radius: 14px; font: 26px "Cascadia Code", Consolas, monospace; background: rgba(0,0,0,.4); border: 1px solid rgba(220,200,255,.3); color: #e9ddff; }
+
+/* Scene 5 — workbench */
+#s5 .scene-title { top: 64px; }
+#s5-shot { left: 110px; top: 230px; width: 1080px; }
+#s5-chips { position: absolute; left: 1260px; top: 250px; width: 560px; display: grid; grid-template-columns: 1fr; gap: 20px; }
+.chip { display: flex; align-items: center; gap: 22px; padding: 22px 28px; border-radius: 22px; font-size: 30px; font-weight: 650; }
+.chip .ico { width: 58px; height: 58px; border-radius: 16px; display: grid; place-items: center; font-size: 30px; background: linear-gradient(135deg, rgba(167,139,250,.35), rgba(56,189,248,.28)); }
+.chip small { display: block; font-size: 20px; color: #a9a1c6; font-weight: 450; margin-top: 2px; }
+
+/* Scene 6 — community */
+#s6 .scene-title { top: 110px; }
+#s6-input { position: absolute; left: 360px; top: 330px; width: 1200px; height: 112px; display: flex; align-items: center; gap: 26px; padding: 0 40px; font: 40px "Cascadia Code", Consolas, monospace; }
+#s6-input .gh { font-family: "Segoe UI", sans-serif; font-size: 26px; color: #a79fc4; letter-spacing: .1em; }
+#s6-input .btn { margin-left: auto; font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; font-size: 26px; font-weight: 750; color: #0e0a1a; padding: 14px 30px; border-radius: 16px; background: linear-gradient(125deg, #f0abfc, #a78bfa 35%, #38bdf8 70%, #5eead4); }
+#s6-cards { position: absolute; left: 160px; right: 160px; top: 540px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 30px; }
+.pkg { padding: 34px 32px; }
+.pkg .ico { font-size: 54px; }
+.pkg strong { display: block; margin-top: 16px; font-size: 32px; }
+.pkg span { display: block; margin-top: 8px; font-size: 21px; color: #a9a1c6; }
+.pkg .ok { margin-top: 20px; font-size: 22px; font-weight: 700; color: #6ee7b7; }
+#s6-foot { position: absolute; left: 0; right: 0; top: 900px; text-align: center; }
+
+/* Scene 7 — outro */
+#s7 .col { position: absolute; left: 0; right: 0; top: 180px; display: flex; flex-direction: column; align-items: center; }
+#s7-halo { position: absolute; top: -60px; width: 340px; height: 340px; border-radius: 50%; background: conic-gradient(#f0abfc, #a78bfa, #38bdf8, #5eead4, #fbbf24, #f0abfc); filter: blur(44px); opacity: .7; }
+#s7-logo { position: relative; width: 200px; height: 200px; border-radius: 48px; box-shadow: 0 30px 90px rgba(167,139,250,.55); }
+#s7-title { margin-top: 44px; font-size: 128px; font-weight: 850; letter-spacing: -.02em; line-height: 1; }
+#s7-tag { margin-top: 26px; font-size: 34px; color: #ddd3f7; }
+#s7-url { margin-top: 46px; padding: 22px 44px; font: 600 40px "Cascadia Code", Consolas, monospace; color: #fff; }
+#s7-badges { margin-top: 40px; display: flex; gap: 18px; }
+.badge { padding: 12px 26px; border-radius: 999px; font-size: 25px; font-weight: 650; border: 1px solid rgba(220,200,255,.35); background: rgba(255,255,255,.06); }
+.badge.star { color: #0e0a1a; border: none; background: linear-gradient(125deg, #fde68a, #fbbf24); }
+#s7-note { position: absolute; left: 0; right: 0; bottom: 42px; text-align: center; font-size: 19px; color: #7f789a; }
+
+/* Persistent companion + progress */
+#pet { position: absolute; right: 54px; bottom: 40px; width: 230px; opacity: 0; filter: drop-shadow(0 16px 40px rgba(169,116,255,.6)); }
+#progress { position: absolute; left: 0; bottom: 0; height: 5px; background: linear-gradient(90deg, #f0abfc, #a78bfa, #38bdf8, #5eead4); box-shadow: 0 0 18px rgba(167,139,250,.8); }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="grid"></div>
+  <div id="r1" class="ribbon"></div>
+  <div id="r2" class="ribbon"></div>
+  <div id="r3" class="ribbon"></div>
+  <img id="portrait" src="../assets/gemini-desk-complete.png" alt="">
+  <div id="vignette"></div>
+
+  <section class="scene" id="s1">
+    <div class="col">
+      <div id="s1-halo"></div>
+      <img id="s1-logo" src="../assets/icon.png" alt="">
+      <h1 id="s1-title" class="prism">OpenGravity</h1>
+      <p id="s1-sub">Hachimi · 非官方开源 Antigravity 桌面工作台</p>
+    </div>
+  </section>
+
+  <section class="scene" id="s2">
+    <div id="s2-left">
+      <div class="kicker">Powered by agy acp</div>
+      <div class="headline">官方内核<br><span class="prism">更自由的外壳</span></div>
+      <p class="sub">直接驱动官方 Antigravity CLI，<br>账号凭据永远只留在你本机。</p>
+    </div>
+    <div id="s2-term" class="glass">
+      <div class="term-bar"><i style="background:#fb7185"></i><i style="background:#fbbf24"></i><i style="background:#34d399"></i><span>PowerShell — OpenGravity</span></div>
+      <div class="term-body">
+        <div class="term-line" id="t1"></div>
+        <div class="term-line ok" id="t2"></div>
+        <div class="term-line" id="t3"></div>
+        <div class="term-line ok" id="t4"></div>
+        <div class="term-line ok" id="t5"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="scene" id="s3">
+    <div class="scene-title"><div class="kicker">Native Experience</div><div class="headline">原生 Antigravity，<span class="prism">开箱即用</span></div></div>
+    <div class="shot-wrap" id="s3-shot">
+      <img class="shot" src="media/ui-chat.png" alt="">
+      <div class="mask" id="m-search">设计 OpenGravity 宣传视频</div>
+      <div class="mask" id="m-list">
+        <div>Improve Hachimi Open Source</div>
+        <div class="sel">设计 OpenGravity 宣传视频</div>
+        <div>接入官方 /usage 云端额度</div>
+        <div>修复弹窗 Esc 退出</div>
+        <div>社区 registry 规范</div>
+        <div>代码工作台布局优化</div>
+      </div>
+      <div class="mask" id="m-bubble">帮我给 OpenGravity 做一个宣传视频</div>
+      <div class="mask" id="m-reply">好的！先规划分镜：开场 Logo → 官方内核 → 原生体验 → 云端额度 → 工作台 → 社区 → 结尾。</div>
+    </div>
+    <div class="callout" id="c31"><b>●</b>实时思考链 · 计时</div>
+    <div class="callout" id="c32"><b>/</b>原生指令</div>
+    <div class="callout" id="c33"><b>⇅</b>会话秒开同步</div>
+    <div class="callout" id="c34"><b>⛨</b>多模型 · 权限盾牌</div>
+  </section>
+
+  <section class="scene" id="s4">
+    <div id="s4-card" class="glass">
+      <h3>额度余量 <em>实时云端同步</em></h3>
+      <div class="q-group">Gemini Models</div>
+      <div class="q-row"><div class="q-head"><span>5h 额度</span><strong id="q1">0%</strong></div><div class="q-bar"><i id="b1" class="mid"></i></div><div class="q-reset">1小时9分后重置</div></div>
+      <div class="q-row"><div class="q-head"><span>周额度</span><strong id="q2">0%</strong></div><div class="q-bar"><i id="b2" class="high"></i></div><div class="q-reset">6天15小时后重置</div></div>
+      <div class="q-group">Claude and GPT models</div>
+      <div class="q-row"><div class="q-head"><span>5h 额度</span><strong id="q3">0%</strong></div><div class="q-bar"><i id="b3" class="high"></i></div></div>
+      <div class="q-row"><div class="q-head"><span>周额度</span><strong id="q4">0%</strong></div><div class="q-bar"><i id="b4" class="high"></i></div></div>
+    </div>
+    <div id="s4-right">
+      <div class="kicker">Live Quota HUD</div>
+      <div id="s4-zero" class="prism">0<small>Token</small></div>
+      <p class="sub">查询额度不走模型推理、不扣额度，<br>每轮对话结束自动同步。</p>
+      <div class="cmd-pill">agy -p "/usage" --output-format json</div>
+    </div>
+  </section>
+
+  <section class="scene" id="s5">
+    <div class="scene-title"><div class="kicker">All-in-one Workbench</div><div class="headline">代码 · 终端 · 命令面板，<span class="prism">一个窗口</span></div></div>
+    <div class="shot-wrap" id="s5-shot"><img class="shot" src="media/ui-workbench.png" alt=""></div>
+    <div id="s5-chips">
+      <div class="chip glass"><div class="ico">📝</div><div>多标签代码编辑<small>行号 · 全文搜索 · Markdown 预览</small></div></div>
+      <div class="chip glass"><div class="ico">🌈</div><div>彩色 Git Diff<small>变更统计直达输入框上方</small></div></div>
+      <div class="chip glass"><div class="ico">⌨️</div><div>集成终端<small>报错一键发给 AI 诊断</small></div></div>
+      <div class="chip glass"><div class="ico">🔍</div><div>Ctrl+K 命令面板<small>命令 · 会话 · 文件一处搜</small></div></div>
+      <div class="chip glass"><div class="ico">🧩</div><div>MCP 一键接入<small>连接会话自动注入</small></div></div>
+    </div>
+  </section>
+
+  <section class="scene" id="s6">
+    <div class="scene-title"><div class="kicker">Zero-Server Community</div><div class="headline">GitHub 就是<span class="prism">社区市场</span></div></div>
+    <div id="s6-input" class="glass"><span class="gh">GITHUB</span><span id="s6-type"></span><span class="btn" id="s6-btn">拉取并安装</span></div>
+    <div id="s6-cards">
+      <div class="pkg glass"><div class="ico">🧩</div><strong>MCP 服务器</strong><span>memory · context7 · playwright</span><div class="ok">✓ 已安装</div></div>
+      <div class="pkg glass"><div class="ico">🎨</div><strong>虹彩主题</strong><span>赛博霓虹 · 樱色棱镜</span><div class="ok">✓ 已应用</div></div>
+      <div class="pkg glass"><div class="ico">⚡</div><strong>快捷动作</strong><span>审查 · 重构 · 补测试</span><div class="ok">✓ 已导入</div></div>
+      <div class="pkg glass"><div class="ico">🐱</div><strong>角色包</strong><span>idle · thinking · happy</span><div class="ok">✓ 已启用</div></div>
+    </div>
+    <div id="s6-foot"><p class="sub">无需服务器 · 一个 <b style="color:#e9ddff">hachimi.json</b> 就能发布扩展</p></div>
+  </section>
+
+  <section class="scene" id="s7">
+    <div class="col">
+      <div id="s7-halo"></div>
+      <img id="s7-logo" src="../assets/icon.png" alt="">
+      <h1 id="s7-title" class="prism">OpenGravity</h1>
+      <p id="s7-tag">流动虹彩 · 原生内核 · 零服务器社区</p>
+      <div id="s7-url" class="glass">github.com/theVivia/OpenGravity</div>
+      <div id="s7-badges">
+        <span class="badge">MIT 开源</span>
+        <span class="badge">Electron</span>
+        <span class="badge">Antigravity ACP</span>
+        <span class="badge star">⭐ Star 一下</span>
+      </div>
+    </div>
+    <p id="s7-note">非官方社区项目，与 Google 等公司无隶属关系 · 角色素材遵循 CC BY-NC-SA 4.0</p>
+  </section>
+
+  <img id="pet" src="../assets/crosspet/idle.webp" alt="">
+  <div id="progress"></div>
+</div>
+
+<script>
+const D = 34;
+window.PROMO_DURATION = D;
+const $ = (id) => document.getElementById(id);
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const prog = (t, a, b) => clamp((t - a) / (b - a));
+const eo = (x) => 1 - Math.pow(1 - x, 3);
+const eio = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
+const back = (x) => { const c = 1.70158, c3 = c + 1; return 1 + c3 * Math.pow(x - 1, 3) + c * Math.pow(x - 1, 2); };
+const lerp = (a, b, x) => a + (b - a) * x;
+const windowAlpha = (t, a, b, f = 0.55) => Math.min(eo(prog(t, a, a + f)), 1 - eio(prog(t, b - f, b)));
+
+const SCENES = [
+  ['s1', 0, 4.3], ['s2', 4.0, 9.3], ['s3', 9.0, 15.3], ['s4', 15.0, 20.3],
+  ['s5', 20.0, 25.3], ['s6', 25.0, 29.8], ['s7', 29.5, D + 1]
+];
+
+// Split title into letters for staggered reveal
+const titleEl = $('s1-title');
+titleEl.innerHTML = '';
+const letters = [...'OpenGravity'].map((ch) => {
+  const s = document.createElement('span');
+  s.textContent = ch;
+  s.className = 'prism';
+  titleEl.append(s);
+  return s;
+});
+titleEl.classList.remove('prism');
+
+function pop(el, t, a, dur = 0.6, dy = 40) {
+  const k = prog(t, a, a + dur);
+  el.style.opacity = eo(k);
+  el.style.transform = `translateY(${(1 - eo(k)) * dy}px) scale(${lerp(0.94, 1, back(k))})`;
+}
+
+function typeInto(el, text, t, a, cps, prefixHtml = '') {
+  const n = Math.floor(clamp((t - a) * cps, 0, text.length));
+  const typing = t >= a && n < text.length;
+  const showCaret = typing || (t >= a && n === text.length && Math.floor(t * 2.2) % 2 === 0 && t < a + text.length / cps + 0.8);
+  el.innerHTML = '';
+  if (t < a) return;
+  if (prefixHtml) el.insertAdjacentHTML('beforeend', prefixHtml);
+  el.append(document.createTextNode(text.slice(0, n)));
+  if (showCaret) { const c = document.createElement('span'); c.className = 'caret'; el.append(c); }
+}
+
+const POSES = { s1: 'idle', s2: 'thinking', s3: 'writing', s4: 'asking', s5: 'writing', s6: 'thinking', s7: 'happy' };
+
+window.seek = (t) => {
+  // Background aurora drift
+  $('r1').style.transform = `translate(${-300 + Math.sin(t * 0.35) * 260}px, ${80 + Math.cos(t * 0.28) * 120}px) rotate(${-12 + Math.sin(t * 0.2) * 8}deg)`;
+  $('r2').style.transform = `translate(${700 + Math.cos(t * 0.31) * 300}px, ${520 + Math.sin(t * 0.37) * 130}px) rotate(${14 + Math.cos(t * 0.25) * 10}deg)`;
+  $('r3').style.transform = `translate(${200 + Math.sin(t * 0.42 + 1) * 340}px, ${720 + Math.cos(t * 0.33) * 110}px) rotate(${-6 + Math.sin(t * 0.3) * 12}deg)`;
+  $('grid').style.transform = `translate(${(t * 18) % 64}px, ${(t * 10) % 64}px)`;
+  $('progress').style.width = `${(t / D) * 100}%`;
+
+  let active = 's1';
+  for (const [id, a, b] of SCENES) {
+    const al = windowAlpha(t, a, b);
+    const el = $(id);
+    el.style.opacity = al;
+    el.style.visibility = al > 0.001 ? 'visible' : 'hidden';
+    el.style.transform = `scale(${lerp(1.04, 1, al)})`;
+    el.style.filter = al < 0.999 ? `blur(${(1 - al) * 14}px)` : 'none';
+    if (t >= a) active = id;
+  }
+
+  // Portrait only during intro & outro
+  const portraitA = Math.max(windowAlpha(t, 0, 4.3) * 0.16, windowAlpha(t, 29.5, D + 1) * 0.12);
+  $('portrait').style.opacity = portraitA;
+  $('portrait').style.transform = `translateX(${Math.sin(t * 0.3) * 20}px)`;
+
+  // Scene 1
+  pop($('s1-logo'), t, 0.15, 0.8, 60);
+  $('s1-halo').style.opacity = 0.75 * eo(prog(t, 0.1, 1.0));
+  $('s1-halo').style.transform = `rotate(${t * 40}deg) scale(${lerp(0.6, 1, eo(prog(t, 0.1, 1.2)))})`;
+  letters.forEach((s, i) => {
+    const k = prog(t, 0.7 + i * 0.055, 1.25 + i * 0.055);
+    s.style.opacity = eo(k);
+    s.style.transform = `translateY(${(1 - eo(k)) * 70}px) rotate(${(1 - eo(k)) * 8}deg)`;
+  });
+  pop($('s1-sub'), t, 1.7, 0.7, 30);
+
+  // Scene 2
+  pop($('s2-left'), t, 4.3, 0.8, 50);
+  const term = $('s2-term');
+  const tk = eo(prog(t, 4.5, 5.3));
+  term.style.opacity = tk;
+  term.style.transform = `perspective(1600px) rotateY(${lerp(-24, -8, tk)}deg) translateX(${(1 - tk) * 120}px)`;
+  typeInto($('t1'), 'agy acp --login', t, 5.3, 22, '<span class="ps">PS&gt; </span>');
+  typeInto($('t2'), '✓ 已登录 Google 账号 · Google AI Pro', t, 6.3, 90);
+  typeInto($('t3'), 'npm start', t, 6.9, 22, '<span class="ps">PS&gt; </span>');
+  typeInto($('t4'), '✓ 已连接官方 agy acp v1.5.13', t, 7.6, 90);
+  typeInto($('t5'), '✓ 已同步 16 个 Antigravity 会话', t, 8.1, 90);
+
+  // Scene 3
+  const s3k = eo(prog(t, 9.1, 10.2));
+  const s3drift = prog(t, 9.1, 15.3);
+  $('s3-shot').style.opacity = s3k;
+  $('s3-shot').style.transform = `perspective(2200px) rotateX(${lerp(14, 4, s3k)}deg) rotateY(${lerp(-10, 4, s3drift)}deg) translateY(${(1 - s3k) * 120}px) scale(${lerp(0.9, 1.0, s3k)})`;
+  ['c31', 'c32', 'c33', 'c34'].forEach((id, i) => pop($(id), t, 10.4 + i * 0.45, 0.6, 30));
+
+  // Scene 4
+  pop($('s4-card'), t, 15.3, 0.8, 60);
+  pop($('s4-right'), t, 15.7, 0.8, 60);
+  const vals = [49, 84, 100, 100];
+  vals.forEach((v, i) => {
+    const k = eo(prog(t, 16.1 + i * 0.25, 17.6 + i * 0.25));
+    const cur = Math.round(v * k);
+    $('q' + (i + 1)).textContent = `${cur}% 剩余`;
+    $('b' + (i + 1)).style.width = `${cur}%`;
+  });
+  const zk = prog(t, 16.4, 17.0);
+  $('s4-zero').style.transform = `scale(${lerp(1.5, 1, back(zk))})`;
+  $('s4-zero').style.opacity = eo(zk);
+
+  // Scene 5
+  const s5k = eo(prog(t, 20.1, 21.2));
+  $('s5-shot').style.opacity = s5k;
+  $('s5-shot').style.transform = `perspective(2200px) rotateY(${lerp(18, 8, s5k)}deg) translateX(${(1 - s5k) * -140}px) scale(${lerp(0.9, 1, s5k)})`;
+  [...$('s5-chips').children].forEach((el, i) => {
+    const k = prog(t, 21.0 + i * 0.32, 21.6 + i * 0.32);
+    el.style.opacity = eo(k);
+    el.style.transform = `translateX(${(1 - eo(k)) * 90}px)`;
+  });
+
+  // Scene 6
+  pop($('s6-input'), t, 25.3, 0.7, 40);
+  typeInto($('s6-type'), 'awesome-dev/hachimi-pack', t, 25.9, 20);
+  const pressed = t > 27.2 && t < 27.45;
+  $('s6-btn').style.transform = `scale(${pressed ? 0.94 : 1})`;
+  $('s6-btn').style.filter = pressed ? 'brightness(1.25)' : 'none';
+  [...$('s6-cards').children].forEach((el, i) => pop(el, t, 27.4 + i * 0.25, 0.6, 70));
+  pop($('s6-foot'), t, 28.5, 0.6, 20);
+
+  // Scene 7
+  pop($('s7-logo'), t, 29.7, 0.8, 50);
+  $('s7-halo').style.opacity = 0.7 * eo(prog(t, 29.6, 30.4));
+  $('s7-halo').style.transform = `rotate(${t * 45}deg)`;
+  pop($('s7-title'), t, 30.1, 0.7, 50);
+  pop($('s7-tag'), t, 30.5, 0.6, 30);
+  pop($('s7-url'), t, 30.9, 0.6, 30);
+  pop($('s7-badges'), t, 31.3, 0.6, 30);
+  pop($('s7-note'), t, 31.8, 0.6, 10);
+
+  // Companion pet
+  const pose = POSES[active] || 'idle';
+  const src = `../assets/crosspet/${pose}.webp`;
+  const pet = $('pet');
+  if (!pet.src.endsWith(`/${pose}.webp`)) pet.src = src;
+  const petA = active === 's1' ? 0 : eo(prog(t, 4.6, 5.4));
+  pet.style.opacity = petA;
+  pet.style.transform = `translateY(${Math.sin(t * 2.6) * 10}px)`;
+};
+
+window.seek(0);
+</script>
+</body>
+</html>
