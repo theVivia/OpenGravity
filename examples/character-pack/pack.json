@@ -1,0 +1,13 @@
+{
+  "name": "My Companion Pack",
+  "author": "YourName",
+  "license": "CC BY-NC-SA 4.0",
+  "description": "社区自定义伴侣角色包模板（将对应表情图放在同目录后在 Hachimi 中选择本文件夹导入）",
+  "poses": {
+    "idle": "idle.webp",
+    "thinking": "thinking.webp",
+    "writing": "writing.webp",
+    "asking": "asking.webp",
+    "happy": "happy.webp"
+  }
+}

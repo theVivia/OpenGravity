@@ -1,0 +1,24 @@
+{
+  "name": "hachimi",
+  "productName": "Hachimi",
+  "version": "0.3.0",
+  "description": "Open-source community desktop workbench powered by the official Antigravity ACP CLI with zero-server GitHub ecosystem.",
+  "license": "MIT",
+  "main": "main.cjs",
+  "keywords": [
+    "antigravity",
+    "acp",
+    "electron",
+    "mcp",
+    "ai-workbench",
+    "open-source"
+  ],
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/acp.test.cjs test/workspace.test.cjs test/ecosystem.test.cjs test/community.test.cjs test/markdown.test.cjs test/terminal.test.cjs test/usage.test.cjs",
+    "smoke": "electron . --smoke-test"
+  },
+  "devDependencies": {
+    "electron": "45.6.0"
+  }
+}

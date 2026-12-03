@@ -1,0 +1,33 @@
+const assert = require('node:assert/strict');
+const { once } = require('node:events');
+const path = require('node:path');
+const { test } = require('node:test');
+const { AcpClient, choices } = require('../acp.cjs');
+
+test('ACP workflow streams chunks, selects a model and passes permission decisions', { timeout: 5000 }, async (t) => {
+  const client = new AcpClient(process.execPath, [path.join(__dirname, 'fixture.cjs')], __dirname);
+  t.after(() => client.close());
+  const init = await client.initialize();
+  assert.equal(init.protocolVersion, 1);
+  const { sessionId, configOptions } = await client.request('session/new', { cwd: __dirname, mcpServers: [] });
+  assert.deepEqual(choices(configOptions[0]).map((choice) => choice.value), ['hydrogen', 'neon']);
+  const changed = await client.request('session/set_config_option', { sessionId, configId: 'model', value: 'neon' });
+  assert.equal(changed.configOptions[0].currentValue, 'neon');
+  const updates = [];
+  client.on('update', ({ update }) => updates.push(update));
+  const pending = once(client, 'permission');
+  const result = client.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'test' }] });
+  const [prompt] = await pending;
+  assert.equal(updates[0].content.text, '已收到');
+  assert.throws(() => client.decide(prompt.id, 'unknown'), /失效/);
+  client.decide(prompt.id, 'approve');
+  assert.equal((await result).stopReason, 'end_turn');
+  assert.equal(updates.find((item) => item.sessionUpdate === 'tool_call_update').status, 'completed');
+  assert.equal(updates.at(-1).content.text, '。审批已处理。');
+  const second = once(client, 'permission');
+  const cancelled = client.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'cancel' }] });
+  await second;
+  client.cancel(sessionId);
+  assert.equal((await cancelled).stopReason, 'cancelled');
+  assert.equal(client.permissions.size, 0);
+});

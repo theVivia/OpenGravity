@@ -1,0 +1,38 @@
+{
+  "format": "hachimi-package",
+  "version": 1,
+  "id": "hachimi-starter-bundle",
+  "type": "bundle",
+  "name": "Hachimi 社区开发者示例包",
+  "author": "Hachimi Community",
+  "license": "MIT",
+  "description": "包含赛博霓虹主题、Memory MCP 与代码审查快捷动作的标准 hachimi.json 示例",
+  "theme": {
+    "intensity": 90,
+    "hue": 155,
+    "opacity": 58,
+    "portrait-opacity": 16,
+    "motion": true,
+    "size": 100
+  },
+  "mcpServers": [
+    {
+      "name": "memory",
+      "enabled": true,
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-memory"],
+      "description": "跨会话本地知识图谱记忆"
+    }
+  ],
+  "actions": [
+    {
+      "command": "pr-summary",
+      "title": "生成 PR 说明",
+      "description": "根据当前 Git 改动生成结构化 Pull Request 描述",
+      "prompt": "请根据当前工作区与主分支的差异，生成一份清晰的 Pull Request 描述（包含背景、改动清单、测试与影响范围）：",
+      "author": "Hachimi Community",
+      "enabled": true
+    }
+  ]
+}

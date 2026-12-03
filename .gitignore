@@ -1,0 +1,6 @@
+node_modules/
+.official-install.ps1
+assets/user/
+*.log
+.DS_Store
+Thumbs.db

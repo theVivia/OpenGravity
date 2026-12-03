@@ -1,0 +1,979 @@
+const { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, net, session: electronSession, shell } = require('electron');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { fileURLToPath } = require('node:url');
+const { execFile, spawn } = require('node:child_process');
+const { promisify } = require('node:util');
+const { AcpClient, choices } = require('./acp.cjs');
+const workspace = require('./workspace.cjs');
+const { EcosystemStore } = require('./ecosystem.cjs');
+const { WorkspaceTerminal } = require('./terminal.cjs');
+const community = require('./community.cjs');
+const { parseUsageJson } = require('./usage.cjs');
+
+const execFileAsync = promisify(execFile);
+
+const page = path.join(__dirname, 'index.html');
+const appIcon = path.join(__dirname, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
+const smoke = process.argv.includes('--smoke-test');
+const liveTest = process.argv.includes('--live-test');
+const testing = smoke || liveTest;
+if (testing) app.setPath('userData', path.join(app.getPath('temp'), liveTest ? 'hachimi-live' : 'hachimi-smoke'));
+
+let hasSingleInstanceLock = true;
+if (!testing) {
+  hasSingleInstanceLock = app.requestSingleInstanceLock();
+  if (!hasSingleInstanceLock) {
+    app.quit();
+  } else {
+    app.on('second-instance', () => {
+      if (window && !window.isDestroyed()) {
+        if (window.isMinimized()) window.restore();
+        window.show();
+        window.focus();
+      }
+    });
+  }
+}
+
+let window;
+let tray;
+let isQuitting = false;
+let client;
+let session;
+let options = [];
+let busy = false;
+let connecting = false;
+let selectedDirectory;
+let ecosystem;
+let terminal;
+
+function emit(type, data) {
+  if (window && !window.isDestroyed()) window.webContents.send('acp:event', { type, data });
+}
+
+function emitTerminal(payload) {
+  if (window && !window.isDestroyed()) window.webContents.send('terminal:event', payload);
+}
+
+async function resolveProxyEnv(setting = 'auto') {
+  const mode = (setting || 'auto').trim();
+  if (mode === 'none') return { proxyUrl: '', env: {} };
+  let proxyUrl = '';
+  if (mode !== 'auto') {
+    proxyUrl = /^[a-z]+:\/\//i.test(mode) ? mode : `http://${mode}`;
+  } else {
+    try {
+      const raw = await electronSession.defaultSession.resolveProxy('https://daily-cloudcode-pa.googleapis.com');
+      // e.g. "PROXY 127.0.0.1:7890; DIRECT" or "SOCKS5 127.0.0.1:10808"
+      for (const part of String(raw || '').split(';')) {
+        const trimmed = part.trim();
+        const m = trimmed.match(/^(PROXY|HTTPS|SOCKS5|SOCKS4|SOCKS)\s+(\S+)$/i);
+        if (m) {
+          const scheme = m[1].toUpperCase().startsWith('SOCKS') ? 'socks5' : 'http';
+          proxyUrl = `${scheme}://${m[2]}`;
+          break;
+        }
+      }
+    } catch {}
+    if (!proxyUrl) {
+      proxyUrl = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY || '';
+    }
+  }
+  if (!proxyUrl) return { proxyUrl: '', env: {} };
+  return {
+    proxyUrl,
+    env: {
+      HTTP_PROXY: proxyUrl,
+      HTTPS_PROXY: proxyUrl,
+      ALL_PROXY: proxyUrl,
+      http_proxy: proxyUrl,
+      https_proxy: proxyUrl,
+      all_proxy: proxyUrl
+    }
+  };
+}
+
+async function findAgy(customPath = '') {
+  if (customPath && path.isAbsolute(customPath)) {
+    if (await fs.stat(customPath).then((item) => item.isFile(), () => false)) return customPath;
+  }
+  const name = process.platform === 'win32' ? 'agy.exe' : 'agy';
+  const dirs = [
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'agy', 'bin'),
+    path.join(app.getPath('home'), '.local', 'bin'),
+    ...(process.env.PATH ?? '').split(path.delimiter)
+  ];
+  for (const dir of dirs) {
+    if (!dir || !path.isAbsolute(dir)) continue;
+    const candidate = path.join(dir, name);
+    if (await fs.stat(candidate).then((item) => item.isFile(), () => false)) return candidate;
+  }
+  throw new Error('找不到 agy。安装官方 Antigravity CLI 并运行 agy acp --login 后重连。');
+}
+
+function handle(name, callback) {
+  ipcMain.handle(name, (event, ...params) => {
+    const source = new URL(event.senderFrame.url);
+    if (event.sender !== window.webContents || source.protocol !== 'file:' || fileURLToPath(source) !== page) {
+      throw new Error('无效的应用窗口');
+    }
+    return callback(...params);
+  });
+}
+
+function active() {
+  if (!client || !session) throw new Error('请先连接 Antigravity');
+  return [client, session];
+}
+
+function reportChoices() {
+  emit('config', options);
+}
+
+// Window Controls (Frameless custom titlebar)
+handle('win:minimize', () => { window?.minimize(); });
+handle('win:maximize', () => {
+  if (!window) return false;
+  if (window.isMaximized()) window.unmaximize();
+  else window.maximize();
+  return window.isMaximized();
+});
+handle('win:close', () => { window?.close(); });
+handle('win:isMaximized', () => Boolean(window?.isMaximized()));
+
+function normalizeAcpCwd(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  let decoded = raw;
+  try { decoded = decodeURIComponent(raw); } catch {}
+  if (process.platform === 'win32' && /^[\\/][A-Za-z]:/.test(decoded)) {
+    decoded = decoded.slice(1);
+  }
+  return path.normalize(decoded);
+}
+
+handle('app:initial', async () => {
+  if (testing) selectedDirectory ??= __dirname;
+  else selectedDirectory ??= app.getPath('home');
+  return {
+    directory: selectedDirectory,
+    smoke,
+    liveTest,
+    version: app.getVersion(),
+    platform: process.platform
+  };
+});
+
+handle('app:choose', async () => {
+  if (busy || connecting) throw new Error('请先结束当前操作');
+  const result = await dialog.showOpenDialog(window, { properties: ['openDirectory'] });
+  if (result.canceled) return null;
+  if (selectedDirectory !== result.filePaths[0]) client?.close();
+  selectedDirectory = result.filePaths[0];
+  return selectedDirectory;
+});
+
+handle('app:restoreWorkspace', async (directory) => {
+  if (
+    busy || connecting || typeof directory !== 'string' || !path.isAbsolute(directory) ||
+    !await fs.stat(directory).then((entry) => entry.isDirectory(), () => false)
+  ) {
+    throw new Error('原会话的工作区不可用。');
+  }
+  selectedDirectory = directory;
+  return selectedDirectory;
+});
+
+handle('app:openFolder', async () => {
+  if (!selectedDirectory) throw new Error('请先选择项目目录');
+  await shell.openPath(selectedDirectory);
+  return true;
+});
+
+handle('app:openExternal', async (rawUrl) => {
+  if (typeof rawUrl !== 'string' || !/^https?:\/\//i.test(rawUrl)) {
+    throw new Error('只允许打开 http/https 链接');
+  }
+  await shell.openExternal(rawUrl);
+  return true;
+});
+
+handle('app:openLocalFile', async (fileUrl) => {
+  if (typeof fileUrl !== 'string' || !fileUrl.startsWith('file://')) return { openedInWorkbench: false };
+  let fsPath;
+  try {
+    const clean = fileUrl.split('#')[0];
+    fsPath = fileURLToPath(clean);
+  } catch {
+    return { openedInWorkbench: false };
+  }
+  const lineMatch = fileUrl.match(/#L(\d+)/i);
+  const line = lineMatch ? Number(lineMatch[1]) : null;
+  if (selectedDirectory) {
+    try {
+      const root = await fs.realpath(selectedDirectory);
+      const target = await fs.realpath(fsPath);
+      const rel = path.relative(root, target);
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        return { openedInWorkbench: true, relative: rel.split(path.sep).join('/'), line };
+      }
+    } catch {}
+  }
+  await shell.showItemInFolder(fsPath);
+  return { openedInWorkbench: false };
+});
+
+handle('cli:status', async () => {
+  const eco = await ecosystem.get();
+  const { proxyUrl } = await resolveProxyEnv(eco.cli.proxy);
+  try {
+    const exe = await findAgy(eco.cli.customPath);
+    let version = '';
+    try {
+      const { stdout } = await execFileAsync(exe, ['--version'], { timeout: 5000, windowsHide: true });
+      version = stdout.trim().split(/\r?\n/)[0] ?? '';
+    } catch {
+      version = '已检测到可执行文件';
+    }
+    return { installed: true, path: exe, version, proxyUrl };
+  } catch (error) {
+    return { installed: false, path: '', version: '', proxyUrl, error: error.message };
+  }
+});
+
+function launchWindowsPowerShell(script, env) {
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  // Use powershell Start-Process to open a clean interactive console without cmd.exe quote mangling
+  spawn(
+    'powershell.exe',
+    [
+      '-NoProfile',
+      '-WindowStyle', 'Hidden',
+      '-Command',
+      `Start-Process powershell.exe -ArgumentList '-NoExit','-NoLogo','-EncodedCommand','${encoded}'`
+    ],
+    {
+      detached: true,
+      stdio: 'ignore',
+      env: { ...process.env, ...env },
+      windowsHide: true
+    }
+  ).unref();
+}
+
+handle('cli:login', async () => {
+  const eco = await ecosystem.get();
+  const exe = await findAgy(eco.cli.customPath);
+  const { env: proxyEnv } = await resolveProxyEnv(eco.cli.proxy);
+  if (process.platform === 'win32') {
+    const safeExe = exe.replace(/'/g, "''");
+    launchWindowsPowerShell(`& '${safeExe}' acp --login`, proxyEnv);
+  } else {
+    spawn(exe, ['acp', '--login'], { detached: true, stdio: 'ignore', env: { ...process.env, ...proxyEnv } }).unref();
+  }
+  return true;
+});
+
+handle('cli:install', async () => {
+  const eco = await ecosystem.get();
+  const { env: proxyEnv } = await resolveProxyEnv(eco.cli.proxy);
+  if (process.platform === 'win32') {
+    launchWindowsPowerShell('irm https://antigravity.google/install.ps1 | iex', proxyEnv);
+  } else {
+    spawn('sh', ['-lc', 'curl -fsSL https://antigravity.google/install.sh | sh'], {
+      detached: true,
+      stdio: 'ignore',
+      env: { ...process.env, ...proxyEnv }
+    }).unref();
+  }
+  return true;
+});
+
+handle('workspace:list', (relative) => workspace.list(selectedDirectory, relative));
+handle('workspace:read', (relative) => workspace.read(selectedDirectory, relative));
+handle('workspace:save', (relative, contents, version) => workspace.save(selectedDirectory, relative, contents, version));
+handle('workspace:create', (relative, isDir) => workspace.create(selectedDirectory, relative, isDir));
+handle('workspace:rename', (fromRel, toRel) => workspace.rename(selectedDirectory, fromRel, toRel));
+handle('workspace:remove', (relative) => workspace.remove(selectedDirectory, relative));
+handle('workspace:diff', (relative) => workspace.diff(selectedDirectory, relative));
+handle('workspace:gitStatus', () => workspace.gitStatus(selectedDirectory));
+handle('workspace:searchFiles', (query) => workspace.searchFiles(selectedDirectory, query));
+handle('workspace:searchText', (query) => workspace.searchText(selectedDirectory, query));
+
+handle('context:pickFiles', async () => {
+  const picked = await dialog.showOpenDialog(window, {
+    title: '选择要附加到对话的文件或图片',
+    properties: ['openFile', 'multiSelections']
+  });
+  if (picked.canceled || !picked.filePaths.length) return [];
+  const results = [];
+  for (const fp of picked.filePaths.slice(0, 6)) {
+    const name = path.basename(fp);
+    const ext = path.extname(fp).toLowerCase();
+    const info = await fs.stat(fp).catch(() => null);
+    if (!info || !info.isFile()) continue;
+    if (['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext) && info.size <= 15 * 1024 * 1024) {
+      const buf = await fs.readFile(fp);
+      const mime = ext === '.jpg' ? 'image/jpeg' : `image/${ext.slice(1)}`;
+      const b64 = buf.toString('base64');
+      results.push({ type: 'image', label: name, mimeType: mime, data: b64, previewUrl: `data:${mime};base64,${b64}` });
+    } else if (info.size <= 512 * 1024) {
+      const buf = await fs.readFile(fp);
+      if (!buf.includes(0)) {
+        results.push({
+          type: 'text',
+          label: name,
+          content: `以下是附加文件 \`${fp}\` 的内容：\n\`\`\`\n${buf.toString('utf8').slice(0, 14000)}\n\`\`\``
+        });
+      }
+    }
+  }
+  return results;
+});
+
+handle('context:pickFolder', async () => {
+  const picked = await dialog.showOpenDialog(window, {
+    title: '选择要附加到对话的文件夹',
+    properties: ['openDirectory']
+  });
+  if (picked.canceled || !picked.filePaths[0]) return null;
+  const dir = picked.filePaths[0];
+  const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+  const listing = entries.slice(0, 60).map((e) => (e.isDirectory() ? `${e.name}/` : e.name)).join('\n');
+  return {
+    type: 'text',
+    label: path.basename(dir) + '/',
+    content: `参考目录 \`${dir}\`，包含以下内容：\n\`\`\`\n${listing || '（空目录）'}\n\`\`\``
+  };
+});
+
+handle('terminal:run', (command) => terminal.run(command, selectedDirectory));
+handle('terminal:kill', () => terminal.kill());
+
+handle('chat:export', async (title, markdown) => {
+  if (typeof markdown !== 'string') throw new Error('无效的导出内容');
+  const safeName = (String(title || 'hachimi-chat').replace(/[\\/:*?"<>|]/g, '_').slice(0, 48)) + '.md';
+  const picked = await dialog.showSaveDialog(window, {
+    defaultPath: safeName,
+    filters: [{ name: 'Markdown 文档', extensions: ['md'] }]
+  });
+  if (picked.canceled) return false;
+  await fs.writeFile(picked.filePath, markdown, 'utf8');
+  return true;
+});
+
+handle('theme:import', async () => {
+  const picked = await dialog.showOpenDialog(window, {
+    properties: ['openFile'],
+    filters: [{ name: 'Hachimi 主题', extensions: ['json'] }]
+  });
+  if (picked.canceled) return null;
+  const source = picked.filePaths[0];
+  if ((await fs.stat(source)).size > 16384) throw new Error('主题文件过大。');
+  return JSON.parse(await fs.readFile(source, 'utf8'));
+});
+
+handle('theme:export', async (theme) => {
+  const contents = JSON.stringify(theme, null, 2);
+  if (typeof contents !== 'string' || contents.length > 16384) throw new Error('主题文件无效。');
+  const picked = await dialog.showSaveDialog(window, {
+    defaultPath: 'hachimi-theme.json',
+    filters: [{ name: 'Hachimi 主题', extensions: ['json'] }]
+  });
+  if (picked.canceled) return false;
+  await fs.writeFile(picked.filePath, contents + '\n', 'utf8');
+  return true;
+});
+
+handle('eco:get', () => ecosystem.get());
+handle('eco:saveCli', (cli) => ecosystem.saveCli(cli));
+handle('eco:saveMcp', (servers) => ecosystem.saveMcpServers(servers));
+handle('eco:saveSkills', (skills) => ecosystem.saveSkills(skills));
+handle('eco:saveRegistries', (urls) => ecosystem.saveRegistries(urls));
+
+handle('community:catalog', async () => {
+  const eco = await ecosystem.get();
+  const { env: proxyEnv } = await resolveProxyEnv(eco.cli.proxy);
+  return community.fetchRegistryCatalog(eco.registries, net.fetch.bind(net), proxyEnv);
+});
+
+handle('community:install', async (specOrPkg) => {
+  const eco = await ecosystem.get();
+  const { env: proxyEnv } = await resolveProxyEnv(eco.cli.proxy);
+  if (typeof specOrPkg === 'string') {
+    return community.installFromSource(specOrPkg, ecosystem, net.fetch.bind(net), proxyEnv);
+  }
+  if (specOrPkg?.manifest) {
+    return community.applyManifestPackage(specOrPkg.manifest, null, ecosystem);
+  }
+  if (specOrPkg?.repo) {
+    return community.installFromSource(specOrPkg.repo, ecosystem, net.fetch.bind(net), proxyEnv);
+  }
+  throw new Error('无效的社区安装项。');
+});
+
+handle('eco:importJson', async (title) => {
+  const picked = await dialog.showOpenDialog(window, {
+    title: title || '导入配置',
+    properties: ['openFile'],
+    filters: [{ name: 'JSON 配置', extensions: ['json'] }]
+  });
+  if (picked.canceled) return null;
+  const source = picked.filePaths[0];
+  if ((await fs.stat(source)).size > 256 * 1024) throw new Error('配置文件过大。');
+  return JSON.parse(await fs.readFile(source, 'utf8'));
+});
+
+handle('eco:exportJson', async (defaultName, payload) => {
+  const contents = JSON.stringify(payload, null, 2);
+  const picked = await dialog.showSaveDialog(window, {
+    defaultPath: defaultName || 'hachimi-pack.json',
+    filters: [{ name: 'JSON 配置', extensions: ['json'] }]
+  });
+  if (picked.canceled) return false;
+  await fs.writeFile(picked.filePath, contents + '\n', 'utf8');
+  return true;
+});
+
+handle('eco:importCharacterPack', async () => {
+  const picked = await dialog.showOpenDialog(window, {
+    title: '选择角色包文件夹（需包含 pack.json）',
+    properties: ['openDirectory']
+  });
+  if (picked.canceled) return null;
+  return ecosystem.importCharacterPack(picked.filePaths[0]);
+});
+
+handle('eco:removeCharacterPack', (id) => ecosystem.removeCharacterPack(id));
+
+async function filterAndFormatRemoteSessions(rawSessions) {
+  const brainRoot = path.join(app.getPath('home'), '.gemini', 'antigravity', 'brain');
+  const out = [];
+  for (const s of rawSessions ?? []) {
+    if (!s?.sessionId || !/^[0-9a-f-]{8,64}$/i.test(s.sessionId)) continue;
+    // Match Antigravity IDE: only show real conversations that have a brain/<sessionId> directory
+    const hasBrainDir = await fs.stat(path.join(brainRoot, s.sessionId)).then((st) => st.isDirectory(), () => false);
+    if (!hasBrainDir) continue;
+    out.push({
+      sessionId: s.sessionId,
+      title: s.title || '未命名 Antigravity 会话',
+      directory: normalizeAcpCwd(s.cwd),
+      updatedAt: s.updatedAt || '',
+      source: 'antigravity'
+    });
+  }
+  return out;
+}
+
+handle('acp:readHistory', (sessionId) => loadLocalAntigravityTranscript(sessionId));
+
+let usageFetchPromise = null;
+let lastCloudQuota = null;
+
+async function fetchOfficialUsageQuota(force = false) {
+  if (smoke) return { synced: false, smoke: true, groups: [], summary: {}, updatedAt: 0 };
+  if (!force && lastCloudQuota && Date.now() - lastCloudQuota.updatedAt < 15000) {
+    return lastCloudQuota;
+  }
+  if (usageFetchPromise) return usageFetchPromise;
+
+  usageFetchPromise = (async () => {
+    try {
+      const eco = await ecosystem.get();
+      const executable = await findAgy(eco.cli.customPath);
+      const { env: proxyEnv } = await resolveProxyEnv(eco.cli.proxy);
+      const { stdout } = await execFileAsync(
+        executable,
+        ['-p', '/usage', '--output-format', 'json'],
+        {
+          cwd: selectedDirectory || app.getPath('home'),
+          env: { ...process.env, ...proxyEnv },
+          timeout: 25000,
+          windowsHide: true,
+          maxBuffer: 2 * 1024 * 1024
+        }
+      );
+      const parsed = parseUsageJson(stdout);
+      lastCloudQuota = parsed;
+      return parsed;
+    } catch (err) {
+      const message = err?.stderr?.trim() || err?.message || '查询官方额度失败';
+      if (lastCloudQuota) {
+        return { ...lastCloudQuota, stale: true, error: message };
+      }
+      return { synced: false, groups: [], summary: {}, updatedAt: 0, error: message };
+    } finally {
+      usageFetchPromise = null;
+    }
+  })();
+
+  return usageFetchPromise;
+}
+
+handle('acp:usageStats', (force = false) => fetchOfficialUsageQuota(Boolean(force)));
+
+handle('acp:listSessions', async () => {
+  if (smoke) return [];
+  if (client && !client.closed) {
+    try {
+      const res = await client.request('session/list', {}, 15000);
+      return filterAndFormatRemoteSessions(res?.sessions);
+    } catch {
+      return [];
+    }
+  }
+  const eco = await ecosystem.get();
+  const executable = await findAgy(eco.cli.customPath);
+  const { env: proxyEnv } = await resolveProxyEnv(eco.cli.proxy);
+  const cwd = selectedDirectory || app.getPath('home');
+  const temp = new AcpClient(executable, ['acp'], cwd, proxyEnv);
+  try {
+    await temp.initialize();
+    const res = await temp.request('session/list', {}, 15000);
+    return filterAndFormatRemoteSessions(res?.sessions);
+  } finally {
+    temp.close();
+  }
+});
+
+async function loadLocalAntigravityTranscript(sessionId) {
+  if (!sessionId || !/^[0-9a-f-]{8,64}$/i.test(sessionId)) return [];
+  const logsDir = path.join(app.getPath('home'), '.gemini', 'antigravity', 'brain', sessionId, '.system_generated', 'logs');
+  const candidates = [path.join(logsDir, 'transcript_full.jsonl'), path.join(logsDir, 'transcript.jsonl')];
+  let raw = '';
+  for (const file of candidates) {
+    try {
+      raw = await fs.readFile(file, 'utf8');
+      if (raw) break;
+    } catch {}
+  }
+  if (!raw) return [];
+  const items = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let obj;
+    try { obj = JSON.parse(line); } catch { continue; }
+    if (obj.type === 'USER_INPUT' && obj.source === 'USER_EXPLICIT' && typeof obj.content === 'string') {
+      const m = obj.content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
+      const text = (m ? m[1] : obj.content).trim();
+      if (text) items.push({ role: 'user', text });
+    } else if (obj.type === 'PLANNER_RESPONSE') {
+      if (typeof obj.thinking === 'string' && obj.thinking.trim()) {
+        items.push({ role: 'thought', text: obj.thinking.trim() });
+      }
+      if (typeof obj.content === 'string' && obj.content.trim()) {
+        const clean = obj.content.replace(/<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/g, '').trim();
+        if (clean) items.push({ role: 'agent', text: clean });
+      }
+    }
+  }
+  return items;
+}
+
+let agentMeta = { name: 'Antigravity', version: '', supportsImage: true, canList: false, canAppendPrompt: false };
+let suppressReplay = false;
+
+handle('acp:connect', async (previousSession, previousDirectory, mode = 'auto', skipReplay = false) => {
+  if (busy || connecting) throw new Error('请先结束当前操作');
+  if (previousSession && typeof previousDirectory === 'string' && path.isAbsolute(previousDirectory)) {
+    if (await fs.stat(previousDirectory).then((item) => item.isDirectory(), () => false)) {
+      selectedDirectory = previousDirectory;
+    }
+  }
+  if (!selectedDirectory) selectedDirectory = app.getPath('home');
+  connecting = true;
+  let connection = null;
+  let reused = false;
+  let replayedChunks = 0;
+  try {
+    const eco = await ecosystem.get();
+    const mcpServers = smoke ? [] : await ecosystem.getAcpMcpServers();
+
+    // Reuse the warm ACP process when switching sessions (instant instead of 6s cold respawn!)
+    if (!smoke && client && !client.closed && (mode === 'load' || mode === 'new')) {
+      connection = client;
+      reused = true;
+    } else {
+      const executable = smoke ? process.execPath : await findAgy(eco.cli.customPath);
+      const cliFlags = [];
+      if (eco.cli.skipPermissions) cliFlags.push('--dangerously-skip-permissions');
+      const args = smoke
+        ? [path.join(__dirname, 'test', 'fixture.cjs')]
+        : ['acp', ...cliFlags, ...(eco.cli.extraArgs ?? [])];
+      if (smoke) process.env.ELECTRON_RUN_AS_NODE = '1';
+      const { env: proxyEnv } = smoke ? { env: {} } : await resolveProxyEnv(eco.cli.proxy);
+      try {
+        client?.close();
+        connection = new AcpClient(executable, args, selectedDirectory, proxyEnv);
+        client = connection;
+      } finally {
+        if (smoke) delete process.env.ELECTRON_RUN_AS_NODE;
+      }
+      connection.on('update', (params) => {
+        if (!session || params?.sessionId !== session) return;
+        const uType = params.update?.sessionUpdate;
+        if (uType === 'user_message_chunk' || uType === 'agent_message_chunk') {
+          replayedChunks++;
+          if (suppressReplay) return;
+        }
+        if (uType === 'config_option_update') {
+          options = params.update.configOptions ?? [];
+          reportChoices();
+        }
+        emit('update', params.update);
+      });
+      connection.on('permission', (data) => emit('permission', data));
+      connection.on('permissionClosed', (id) => emit('permissionClosed', id));
+      connection.on('closed', (reason) => {
+        if (client !== connection) return;
+        client = null;
+        session = null;
+        options = [];
+        busy = false;
+        emit('closed', reason);
+      });
+      const info = await connection.initialize();
+      if (info.protocolVersion !== 1) throw new Error(`当前客户端无法使用 ACP v${info.protocolVersion}`);
+      const rawName = info.agentInfo?.title ?? info.agentInfo?.name ?? 'Antigravity';
+      agentMeta = {
+        name: rawName.replace(/\s*ACP\s*Server$/i, '').trim() || 'Antigravity',
+        version: info.agentInfo?.version ?? '',
+        supportsImage: Boolean(info.agentCapabilities?.promptCapabilities?.image),
+        canList: Boolean(info.agentCapabilities?.sessionCapabilities?.list),
+        canAppendPrompt: Boolean(info.agentCapabilities?._meta?.antigravity?.systemPrompt?.append)
+      };
+    }
+
+    const setup = { cwd: selectedDirectory, mcpServers };
+    if (!smoke && eco.cli.systemPrompt?.trim() && agentMeta.canAppendPrompt) {
+      setup._meta = { antigravity: { systemPrompt: { append: eco.cli.systemPrompt.trim() } } };
+    }
+    let result;
+    if (previousSession && mode === 'load') {
+      session = previousSession;
+      suppressReplay = Boolean(skipReplay);
+      try {
+        result = await connection.request('session/load', { ...setup, sessionId: previousSession }, 45000);
+      } finally {
+        suppressReplay = false;
+      }
+      if (!skipReplay && replayedChunks === 0) {
+        const localHistory = await loadLocalAntigravityTranscript(previousSession);
+        for (const msg of localHistory) {
+          const updateType = msg.role === 'user'
+            ? 'user_message_chunk'
+            : msg.role === 'thought'
+              ? 'agent_thought_chunk'
+              : 'agent_message_chunk';
+          emit('update', {
+            sessionUpdate: updateType,
+            content: { type: 'text', text: msg.text }
+          });
+        }
+      }
+    } else if (previousSession) {
+      result = await connection.request('session/resume', { ...setup, sessionId: previousSession }, 30000);
+    } else {
+      result = await connection.request('session/new', setup, 30000);
+    }
+    session = result.sessionId ?? previousSession;
+    if (!session) throw new Error('Antigravity 没有返回会话');
+    options = result.configOptions ?? [];
+    if (!options.some((item) => item.category === 'model') && result.models?.availableModels) {
+      options = [...options, {
+        id: 'legacy-model', name: '模型', category: 'model', type: 'select',
+        currentValue: result.models.currentModelId,
+        options: result.models.availableModels.map((model) => ({ name: model.name, value: model.modelId }))
+      }];
+    }
+    let remoteSessions = null;
+    if (!smoke && !reused && agentMeta.canList) {
+      try {
+        const listed = await connection.request('session/list', {}, 15000);
+        remoteSessions = await filterAndFormatRemoteSessions(listed?.sessions);
+      } catch {}
+    }
+    return {
+      session,
+      directory: selectedDirectory,
+      options,
+      remoteSessions,
+      agent: agentMeta.name,
+      agentVersion: agentMeta.version,
+      tier: result._meta?.antigravity?.tier?.name ?? '',
+      supportsImage: agentMeta.supportsImage,
+      mcpCount: mcpServers.length
+    };
+  } catch (error) {
+    if (!reused) connection?.close();
+    if (error.code === -32000 || /auth|login|sign.in|credential/i.test(error.message)) {
+      throw new Error(`${error.message}\n请点击顶栏「登录 Antigravity」或在终端运行 agy acp --login 登录自己的账号。`);
+    }
+    throw error;
+  } finally {
+    connecting = false;
+  }
+});
+
+handle('acp:disconnect', () => {
+  if (busy || connecting) throw new Error('请先结束当前操作');
+  client?.close();
+});
+
+handle('acp:config', async (id, value) => {
+  const [connection, sessionId] = active();
+  const config = options.find((item) => item.id === id);
+  if (busy || !config || !choices(config).some((item) => item.value === value)) {
+    throw new Error('当前无法修改该选项');
+  }
+  if (id === 'legacy-model') {
+    await connection.request('session/set_model', { sessionId, modelId: value });
+    config.currentValue = value;
+  } else {
+    const result = await connection.request('session/set_config_option', { sessionId, configId: id, value });
+    options = result.configOptions ?? options;
+  }
+  reportChoices();
+});
+
+async function migrateUnwritableSession(connection, oldSessionId) {
+  const eco = await ecosystem.get();
+  const mcpServers = smoke ? [] : await ecosystem.getAcpMcpServers();
+  const cwd = selectedDirectory || app.getPath('home');
+  const setup = { cwd, mcpServers };
+  if (!smoke && eco.cli.systemPrompt?.trim() && agentMeta.canAppendPrompt) {
+    setup._meta = { antigravity: { systemPrompt: { append: eco.cli.systemPrompt.trim() } } };
+  }
+  const prevValues = new Map(options.map((o) => [o.id, o.currentValue]));
+  const created = await connection.request('session/new', setup, 30000);
+  if (!created?.sessionId) throw new Error('无法为该历史会话创建可写 ACP 上下文');
+  session = created.sessionId;
+  options = created.configOptions ?? options;
+  // Re-apply user's previously chosen model / thinking level / mode on the new session
+  for (const [cfgId, val] of prevValues) {
+    const opt = options.find((o) => o.id === cfgId);
+    if (opt && opt.currentValue !== val && choices(opt).some((c) => c.value === val)) {
+      try {
+        const res = await connection.request('session/set_config_option', { sessionId: session, configId: cfgId, value: val });
+        options = res.configOptions ?? options;
+      } catch {}
+    }
+  }
+  reportChoices();
+  emit('sessionMigrated', { oldSessionId, newSessionId: session });
+
+  // Build concise context excerpt from the IDE transcript so the AI seamlessly continues the conversation
+  const history = await loadLocalAntigravityTranscript(oldSessionId);
+  if (!history.length) return '';
+  const recent = history.slice(-8).map((m) =>
+    `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.text.slice(0, 1200)}`
+  ).join('\n\n');
+  return `[系统提示：用户正在续接此前 Antigravity 桌面端会话 ${oldSessionId}，以下是最近对话记录供参考]\n\n${recent}\n\n[以下是用户的新消息]`;
+}
+
+handle('acp:send', async (text, images = []) => {
+  const [connection, sessionId] = active();
+  const hasText = typeof text === 'string' && text.trim().length > 0;
+  const validImages = Array.isArray(images)
+    ? images.filter((img) => img && typeof img.data === 'string' && typeof img.mimeType === 'string').slice(0, 6)
+    : [];
+  if (busy || (!hasText && !validImages.length) || (hasText && text.length > 200000)) {
+    throw new Error('无法发送这条消息');
+  }
+  const buildBlocks = (msgText) => {
+    const out = [];
+    for (const img of validImages) out.push({ type: 'image', data: img.data, mimeType: img.mimeType });
+    if (msgText) out.push({ type: 'text', text: msgText });
+    return out;
+  };
+
+  busy = true;
+  try {
+    try {
+      return await connection.request('session/prompt', { sessionId, prompt: buildBlocks(hasText ? text : '') }, 0);
+    } catch (error) {
+      // Antigravity IDE trajectories cannot be directly appended via CLI ACP ("trajectory not found").
+      // Seamlessly fork into a live ACP session with recent local transcript context and retry!
+      if (!smoke && /trajectory not found|not_found/i.test(error?.message || '')) {
+        const contextPrefix = await migrateUnwritableSession(connection, sessionId);
+        const mergedText = contextPrefix
+          ? `${contextPrefix}\n\n${hasText ? text : '请查看附件图片。'}`
+          : (hasText ? text : '');
+        return await connection.request('session/prompt', { sessionId: session, prompt: buildBlocks(mergedText) }, 0);
+      }
+      throw error;
+    }
+  } finally {
+    busy = false;
+    emit('turnFinished');
+  }
+});
+
+handle('acp:cancel', () => {
+  const [connection, sessionId] = active();
+  connection.cancel(sessionId);
+});
+
+handle('acp:permission', (id, choice) => active()[0].decide(id, choice));
+
+async function runSmoke() {
+  const result = await window.webContents.executeJavaScript(liveTest ? 'window.runLiveTest()' : 'window.runSmoke()');
+  await fs.writeFile(path.join(app.getPath('userData'), 'smoke.json'), JSON.stringify(result, null, 2));
+  const screenshot = await window.webContents.capturePage();
+  await fs.writeFile(path.join(app.getPath('userData'), 'smoke.png'), screenshot.toPNG());
+  client?.close();
+  app.exit(result.passed ? 0 : 1);
+}
+
+function cancelRunningTasks() {
+  try {
+    if (client && session && busy) {
+      client.cancel(session);
+    }
+  } catch {}
+  try { terminal?.kill(); } catch {}
+}
+
+function quitCompletely() {
+  if (isQuitting) return;
+  isQuitting = true;
+  cancelRunningTasks();
+  try { tray?.destroy(); } catch {}
+  tray = null;
+  // Brief delay lets session/cancel flush to ACP stdin before terminating process
+  setTimeout(() => {
+    try { client?.close(); } catch {}
+    app.quit();
+  }, 150);
+}
+
+function restartApp() {
+  if (isQuitting) return;
+  isQuitting = true;
+  cancelRunningTasks();
+  try { tray?.destroy(); } catch {}
+  tray = null;
+  setTimeout(() => {
+    try { client?.close(); } catch {}
+    app.relaunch();
+    app.exit(0);
+  }, 150);
+}
+
+function createTray() {
+  if (testing || tray) return;
+  const img = nativeImage.createFromPath(appIcon);
+  tray = new Tray(img.isEmpty() ? appIcon : img);
+  tray.setToolTip('Hachimi');
+  const showWindow = () => {
+    if (!window || window.isDestroyed()) return;
+    if (window.isMinimized()) window.restore();
+    window.show();
+    window.focus();
+  };
+  const menu = Menu.buildFromTemplate([
+    { label: '显示 Hachimi', click: showWindow },
+    { label: '重启 Hachimi', click: () => restartApp() },
+    { type: 'separator' },
+    { label: '彻底退出 Hachimi（暂停所有任务）', click: () => quitCompletely() }
+  ]);
+  tray.setContextMenu(menu);
+  tray.on('click', showWindow);
+  tray.on('double-click', showWindow);
+}
+
+async function loadWindowState() {
+  if (testing) return { width: 1440, height: 920, maximized: false };
+  const file = path.join(app.getPath('userData'), 'window-state.json');
+  try {
+    const data = JSON.parse(await fs.readFile(file, 'utf8'));
+    return {
+      width: Number.isInteger(data.width) && data.width >= 860 && data.width <= 3840 ? data.width : 1440,
+      height: Number.isInteger(data.height) && data.height >= 580 && data.height <= 2160 ? data.height : 920,
+      maximized: Boolean(data.maximized)
+    };
+  } catch {
+    return { width: 1440, height: 920, maximized: false };
+  }
+}
+
+async function saveWindowState() {
+  if (testing || !window || window.isDestroyed()) return;
+  const file = path.join(app.getPath('userData'), 'window-state.json');
+  const maximized = window.isMaximized();
+  const bounds = maximized ? window.getNormalBounds() : window.getBounds();
+  try {
+    await fs.writeFile(file, JSON.stringify({ width: bounds.width, height: bounds.height, maximized }) + '\n', 'utf8');
+  } catch {}
+}
+
+if (testing || hasSingleInstanceLock) {
+  app.whenReady().then(async () => {
+    app.setName('Hachimi');
+    ecosystem = new EcosystemStore(app.getPath('userData'));
+    await ecosystem.load();
+    terminal = new WorkspaceTerminal(emitTerminal);
+    const winState = await loadWindowState();
+
+    window = new BrowserWindow({
+      width: winState.width,
+      height: winState.height,
+      minWidth: 860,
+      minHeight: 580,
+      title: 'Hachimi',
+      icon: appIcon,
+      frame: false,
+      show: !testing,
+      backgroundColor: '#090910',
+      autoHideMenuBar: true,
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.cjs'),
+        sandbox: true,
+        contextIsolation: true,
+        backgroundThrottling: !testing
+      }
+    });
+    if (!testing && winState.maximized) window.maximize();
+    createTray();
+    let saveTimer = null;
+    const scheduleSaveBounds = () => {
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(() => void saveWindowState(), 350);
+    };
+    window.on('resize', scheduleSaveBounds);
+    window.on('close', (event) => {
+      void saveWindowState();
+      if (!testing && !isQuitting) {
+        event.preventDefault();
+        window.hide();
+      }
+    });
+    window.on('maximize', () => {
+      scheduleSaveBounds();
+      window?.webContents.send('win:state', { maximized: true });
+    });
+    window.on('unmaximize', () => {
+      scheduleSaveBounds();
+      window?.webContents.send('win:state', { maximized: false });
+    });
+    window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    window.webContents.on('will-navigate', (event) => event.preventDefault());
+    await window.loadFile(page);
+    if (testing) await runSmoke();
+  }).catch(async (error) => {
+    if (testing) await fs.writeFile(path.join(app.getPath('userData'), 'smoke.json'), JSON.stringify({ error: error.message }));
+    else dialog.showErrorBox('Hachimi', error.message);
+    app.exit(1);
+  });
+}
+
+app.on('before-quit', () => {
+  isQuitting = true;
+  cancelRunningTasks();
+  try { client?.close(); } catch {}
+  try { tray?.destroy(); } catch {}
+  tray = null;
+});
+app.on('window-all-closed', () => {
+  if (testing || isQuitting) app.quit();
+});

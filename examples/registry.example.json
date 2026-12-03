@@ -1,0 +1,30 @@
+{
+  "format": "hachimi-registry",
+  "version": 1,
+  "name": "Hachimi Community Registry (Example)",
+  "description": "将此文件放入任意公开 GitHub/Gitee 仓库根目录，即可零服务器运营社区扩展市场",
+  "packages": [
+    {
+      "id": "example-sakura-theme",
+      "type": "theme",
+      "name": "樱色棱镜示例主题",
+      "author": "Hachimi Community",
+      "license": "MIT",
+      "description": "可直接通过 registry.json 内联分发或通过 repo 字段指向作者仓库",
+      "manifest": {
+        "format": "hachimi-package",
+        "version": 1,
+        "type": "theme",
+        "name": "樱色棱镜示例主题",
+        "theme": {
+          "intensity": 86,
+          "hue": 288,
+          "opacity": 56,
+          "portrait-opacity": 20,
+          "motion": true,
+          "size": 100
+        }
+      }
+    }
+  ]
+}
