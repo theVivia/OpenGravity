@@ -10,10 +10,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/theVivia/OpenGravity/releases/download/v0.3.0/OpenGravity-promo.mp4"><strong>▶ 观看 / 下载宣传视频 (1080p MP4)</strong></a> ·
-  <a href="promo/OpenGravity-promo.mp4">仓库内视频文件</a> ·
+  <a href="https://github.com/theVivia/OpenGravity/releases/download/v0.3.0/OpenGravity-promo.mp4">下载 1080p 原画视频</a> ·
   <a href="promo/render.cjs">纯代码视频渲染脚本</a>
 </p>
+
+https://github.com/user-attachments/assets/c8497852-1846-4cf1-9176-9512f50b46ce
 
 ---
 
