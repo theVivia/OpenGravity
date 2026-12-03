@@ -3,9 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; connect-src 'none'; base-uri 'none'">
   <title>Hachimi</title>
   <link rel="icon" type="image/png" href="assets/icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Code:ital,wght@0,400..700;1,400..700&family=Noto+Sans+SC:wght@400;500;600;700&family=Noto+Sans:wght@400;500;600;700&display=swap">
   <link rel="stylesheet" href="style.css">
   <script src="markdown.js" defer></script>
   <script src="renderer.js" defer></script>
@@ -18,6 +21,7 @@
     <div class="ribbon r3"></div>
     <div class="starfield"></div>
   </div>
+  <div id="cursor-glow" class="cursor-glow" aria-hidden="true"></div>
 
   <div class="app-shell">
     <!-- Custom Frameless Titlebar -->
@@ -148,10 +152,13 @@
         </div>
 
         <div class="section-label">
-          <h2>Antigravity 会话</h2>
+          <h2>项目与会话</h2>
           <div class="section-actions">
             <span id="history-count">0</span>
-            <button id="sync-sessions" type="button" class="tb-icon-btn sm" title="从 Antigravity 同步最新会话">
+            <button id="add-project" type="button" class="tb-icon-btn sm" title="添加项目文件夹">
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/><path d="M8 7v3.5M6.25 8.75h3.5"/></svg>
+            </button>
+            <button id="sync-sessions" type="button" class="tb-icon-btn sm" title="同步最新会话">
               <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7M13.5 3v2.5H11"/></svg>
             </button>
           </div>
@@ -343,6 +350,23 @@
 
         <!-- Floating Prism Composer Dock -->
         <div class="composer-area">
+          <!-- Pinned Goal & Plan Checklist above Composer -->
+          <details id="plan-dock" class="plan-dock" open hidden>
+            <summary class="plan-dock-head">
+              <span class="plan-dock-dot" aria-hidden="true"></span>
+              <strong id="plan-dock-title">目标与执行计划</strong>
+              <span id="plan-dock-count" class="plan-dock-count">0 / 0</span>
+              <div class="plan-dock-acts">
+                <button id="plan-dock-pause" type="button" class="plan-act-btn" title="暂停 / 继续当前目标">暂停</button>
+                <button id="plan-dock-add" type="button" class="plan-act-btn" title="新增计划步骤">＋步骤</button>
+                <button id="plan-dock-clear" type="button" class="plan-act-btn danger" title="删除整个目标与计划">清空</button>
+                <button id="plan-dock-close" type="button" class="tb-icon-btn sm plan-dock-close" title="暂时隐藏计划栏" aria-label="隐藏计划栏">×</button>
+              </div>
+            </summary>
+            <div id="plan-dock-list" class="plan-dock-list"></div>
+          </details>
+          <!-- Queued / Interrupt-Send Messages Bar -->
+          <div id="queue-bar" class="queue-bar" hidden></div>
           <button id="git-changes-bar" class="git-changes-bar" type="button" hidden>
             <span id="git-changes-files">0 files changed</span>
             <em id="git-changes-ins" class="ins">+0</em>
@@ -395,6 +419,7 @@
 
           <form id="composer" class="composer">
             <div id="attachments" class="attachments" hidden></div>
+            <div id="active-cmd-bar" class="active-cmd-bar" hidden></div>
             <label class="sr-only" for="prompt">消息</label>
             <textarea id="prompt" placeholder="给 Antigravity 发消息… 输入 / 调用原生指令，输入 @ 引用文件，Ctrl+V 粘贴图片" rows="2" maxlength="150000"></textarea>
             <div class="composer-footer">
@@ -471,7 +496,8 @@
         <div class="shortcut-row"><span>退出当前弹窗或浮层菜单</span><kbd>Esc</kbd></div>
         <div class="shortcut-row"><span>新建会话</span><kbd>Ctrl + N</kbd></div>
         <div class="shortcut-row"><span>保存当前代码文件</span><kbd>Ctrl + S</kbd></div>
-        <div class="shortcut-row"><span>发送消息 / 换行</span><kbd>Enter / Shift+Enter</kbd></div>
+        <div class="shortcut-row"><span>发送消息 / 忙时排队 · 换行</span><kbd>Enter / Shift+Enter</kbd></div>
+        <div class="shortcut-row"><span>忙时立即插队（打断当前回合发送）</span><kbd>Ctrl + Enter</kbd></div>
         <div class="shortcut-row"><span>粘贴截图直传多模态</span><kbd>Ctrl + V</kbd></div>
         <div class="shortcut-row"><span>查看快捷键帮助</span><kbd>Ctrl + /</kbd></div>
       </div>

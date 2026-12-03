@@ -56,10 +56,10 @@ contextBridge.exposeInMainWorld('harness', {
   usageStats: (force) => ipcRenderer.invoke('acp:usageStats', force),
   listSessions: () => ipcRenderer.invoke('acp:listSessions'),
   connect: (session, directory, mode, skipReplay) => ipcRenderer.invoke('acp:connect', session, directory, mode, skipReplay),
-  disconnect: () => ipcRenderer.invoke('acp:disconnect'),
-  configure: (id, value) => ipcRenderer.invoke('acp:config', id, value),
-  send: (text, images) => ipcRenderer.invoke('acp:send', text, images),
-  cancel: () => ipcRenderer.invoke('acp:cancel'),
-  decide: (id, option) => ipcRenderer.invoke('acp:permission', id, option),
+  disconnect: (sessionId) => ipcRenderer.invoke('acp:disconnect', sessionId),
+  configure: (id, value, sessionId) => ipcRenderer.invoke('acp:config', id, value, sessionId),
+  send: (text, images, sessionId) => ipcRenderer.invoke('acp:send', text, images, sessionId),
+  cancel: (sessionId) => ipcRenderer.invoke('acp:cancel', sessionId),
+  decide: (id, option, sessionId) => ipcRenderer.invoke('acp:permission', id, option, sessionId),
   subscribe: (handler) => ipcRenderer.on('acp:event', (_event, payload) => handler(payload))
 });

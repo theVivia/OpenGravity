@@ -77,7 +77,21 @@ let changing = false;
 let reply = null;
 let replyRaw = '';
 let replyRaf = 0;
-let planNode = null;
+const messageQueue = [];
+let drainAfterCancel = false;
+let queuePaused = false;
+let planPaused = false;
+const sessionDrafts = new Map();
+const liveSlots = new Map(); // threadId -> SessionSlot
+const slotBySessionId = new Map(); // acpSessionId -> SessionSlot
+let activeOptions = [];
+let currentPlanEntries = null;
+const WORKSTATE_KEY = 'hachimi-workstate-v1';
+let persistedWorkstates = {};
+try { persistedWorkstates = JSON.parse(localStorage.getItem(WORKSTATE_KEY) ?? '{}') || {}; } catch { persistedWorkstates = {}; }
+let savedProjects = [];
+try { savedProjects = JSON.parse(localStorage.getItem('hachimi-projects-v1') ?? '[]'); } catch {}
+if (!Array.isArray(savedProjects)) savedProjects = [];
 let replayUserNode = null;
 let replayUserRaw = '';
 let thoughtNode = null;
@@ -150,10 +164,159 @@ for (const p of Object.values(poses)) {
 }
 let pose = 'idle';
 
+function classifySystemAlert(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return null;
+  const isQuota = /quota reached|rate limit|limit reached|upgrade your subscription|insufficient credits|resource_exhausted|\b429\b/i.test(text);
+  const isWarnPrefix = /^\s*[⚠⚠️]/.test(text);
+  if (!isQuota && !isWarnPrefix) return null;
+  const resetMatch = text.match(/resets?\s+in\s+([0-9dhms\s]+)/i);
+  const resetHint = resetMatch ? `预计 ${resetMatch[1].trim()} 后重置` : '';
+  return {
+    kind: 'warn',
+    isQuota,
+    title: isQuota ? '模型额度已达上限' : '系统警告提示',
+    resetHint,
+    raw: text
+  };
+}
+
 function notice(error) {
   const element = byId('notice');
-  element.textContent = error?.message ?? error ?? '';
-  element.hidden = !element.textContent;
+  const raw = String(error?.message ?? error ?? '').trim();
+  element.replaceChildren();
+  element.classList.remove('alert-warn');
+  if (!raw) {
+    element.hidden = true;
+    return;
+  }
+  const alert = classifySystemAlert(raw);
+  element.hidden = false;
+  if (!alert) {
+    const inner = document.createElement('div');
+    inner.className = 'notice-inner';
+    const body = document.createElement('div');
+    body.className = 'notice-body notice-text';
+    body.textContent = raw;
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'tb-icon-btn sm';
+    close.textContent = '×';
+    close.title = '关闭提示';
+    close.addEventListener('click', () => notice(''));
+    inner.append(body, close);
+    element.append(inner);
+    return;
+  }
+
+  element.classList.add('alert-warn');
+  const inner = document.createElement('div');
+  inner.className = 'notice-inner';
+  const ico = document.createElement('span');
+  ico.className = 'notice-ico';
+  ico.textContent = '⚠';
+  const body = document.createElement('div');
+  body.className = 'notice-body';
+  const titleRow = document.createElement('div');
+  titleRow.className = 'notice-title';
+  titleRow.append(document.createTextNode(alert.title));
+  if (alert.resetHint) {
+    const pill = document.createElement('span');
+    pill.className = 'notice-pill';
+    pill.textContent = alert.resetHint;
+    titleRow.append(pill);
+  }
+  const msg = document.createElement('div');
+  msg.className = 'notice-text';
+  msg.textContent = alert.raw;
+  body.append(titleRow, msg);
+
+  const acts = document.createElement('div');
+  acts.className = 'notice-acts';
+  if (alert.isQuota) {
+    const syncBtn = document.createElement('button');
+    syncBtn.type = 'button';
+    syncBtn.className = 'plan-act-btn';
+    syncBtn.textContent = '↻ 刷新额度';
+    syncBtn.addEventListener('click', () => void refreshUsageStats(true));
+    acts.append(syncBtn);
+  }
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'tb-icon-btn sm';
+  close.textContent = '×';
+  close.title = '关闭提示';
+  close.addEventListener('click', () => notice(''));
+  acts.append(close);
+
+  inner.append(ico, body, acts);
+  element.append(inner);
+}
+
+function workstateKey(t = current) {
+  return t?.session || t?.id || '__new__';
+}
+
+function persistCurrentWorkstate(targetKey = null) {
+  const key = targetKey || workstateKey();
+  const serialQueue = messageQueue.map((q) => ({
+    id: q.id,
+    userText: q.userText || '',
+    displayText: q.displayText || q.userText || '',
+    fullPrompt: q.fullPrompt || q.userText || ''
+  }));
+  const hasPlan = Array.isArray(currentPlanEntries) && currentPlanEntries.length > 0;
+  const draft = promptInput.value || '';
+  if (!hasPlan && !serialQueue.length && !draft.trim()) {
+    delete persistedWorkstates[key];
+  } else {
+    persistedWorkstates[key] = {
+      plan: hasPlan ? { entries: currentPlanEntries, paused: planPaused, hidden: byId('plan-dock').hidden } : null,
+      queue: serialQueue,
+      queuePaused,
+      draft,
+      updatedAt: Date.now()
+    };
+  }
+  // Keep at most 40 persisted session workstates so localStorage stays lean
+  const keys = Object.keys(persistedWorkstates);
+  if (keys.length > 40) {
+    keys.sort((a, b) => (persistedWorkstates[a]?.updatedAt || 0) - (persistedWorkstates[b]?.updatedAt || 0));
+    for (const old of keys.slice(0, keys.length - 40)) delete persistedWorkstates[old];
+  }
+  try { localStorage.setItem(WORKSTATE_KEY, JSON.stringify(persistedWorkstates)); } catch {}
+}
+
+function restorePersistedWorkstate(key, { restoreDraft = true } = {}) {
+  const saved = persistedWorkstates[key];
+  if (!saved) return false;
+  if (saved.plan?.entries?.length) {
+    planPaused = Boolean(saved.plan.paused);
+    showPlan({ entries: saved.plan.entries }, { persist: false });
+    byId('plan-dock').hidden = Boolean(saved.plan.hidden);
+  } else {
+    clearPlanDock(false);
+  }
+  messageQueue.length = 0;
+  for (const q of saved.queue || []) {
+    if (q && (q.fullPrompt || q.userText)) {
+      messageQueue.push({
+        id: q.id || crypto.randomUUID(),
+        userText: q.userText || q.displayText || '',
+        displayText: q.displayText || q.userText || '',
+        fullPrompt: q.fullPrompt || q.userText || '',
+        thumbUrls: [],
+        imagePayload: []
+      });
+    }
+  }
+  queuePaused = Boolean(saved.queuePaused);
+  renderQueueBar();
+  if (restoreDraft && typeof saved.draft === 'string' && !promptInput.value) {
+    promptInput.value = saved.draft;
+    autoGrowPrompt();
+  }
+  return true;
 }
 
 function setEcoStatus(msg = '', isError = false) {
@@ -1065,6 +1228,83 @@ function closePopup() {
   composerPopup.replaceChildren();
 }
 
+const LOCAL_COMMANDS = Object.freeze([
+  { name: 'code', description: '打开或关闭代码工作台', action: 'code' },
+  { name: 'terminal', description: '打开或关闭集成终端', action: 'terminal' },
+  { name: 'eco', description: '打开社区生态与内核中心', action: 'eco' },
+  { name: 'clear', description: '开始一个全新会话', action: 'clear' }
+]);
+
+function detectSlashCommand(rawText) {
+  const m = String(rawText || '').match(/^\s*\/([a-zA-Z0-9_-]+)(?:(\s+)([\s\S]*))?$/);
+  if (!m) return null;
+  const name = m[1];
+  const lower = name.toLowerCase();
+  const hasSpace = Boolean(m[2]);
+  const rest = m[3] || '';
+  const native = acpCommands.find((c) => String(c.name || '').toLowerCase() === lower);
+  if (native) {
+    return { kind: 'native', name: native.name, description: native.description || 'Antigravity 原生指令', hasSpace, rest };
+  }
+  const local = LOCAL_COMMANDS.find((c) => c.name === lower);
+  if (local) {
+    return { kind: 'local', name: local.name, description: local.description, action: local.action, hasSpace, rest };
+  }
+  if (hasSpace) {
+    return { kind: 'unknown', name, description: '未在官方原生指令列表中（将按普通文本发送）', hasSpace, rest };
+  }
+  return null;
+}
+
+function updateActiveCommandUI() {
+  const bar = byId('active-cmd-bar');
+  const composer = byId('composer');
+  if (!bar || !composer) return;
+  const cmd = detectSlashCommand(promptInput.value);
+  if (!cmd) {
+    bar.hidden = true;
+    bar.className = 'active-cmd-bar';
+    bar.replaceChildren();
+    composer.classList.remove('has-active-cmd');
+    return;
+  }
+  composer.classList.toggle('has-active-cmd', cmd.kind === 'native' || cmd.kind === 'local');
+  bar.hidden = false;
+  bar.className = 'active-cmd-bar ' + cmd.kind;
+  bar.replaceChildren();
+
+  const pill = document.createElement('span');
+  pill.className = 'cmd-chip-name';
+  pill.textContent = '/' + cmd.name;
+
+  const status = document.createElement('span');
+  status.className = 'cmd-chip-status';
+  status.textContent = cmd.kind === 'native'
+    ? '原生指令已生效'
+    : cmd.kind === 'local'
+      ? '本地快捷指令'
+      : '未识别指令';
+
+  const desc = document.createElement('span');
+  desc.className = 'cmd-chip-desc';
+  desc.textContent = cmd.description;
+  desc.title = cmd.description;
+
+  const clear = document.createElement('button');
+  clear.type = 'button';
+  clear.className = 'cmd-chip-clear';
+  clear.title = '移除指令前缀（保留后续正文）';
+  clear.textContent = '×';
+  clear.addEventListener('click', () => {
+    promptInput.value = promptInput.value.replace(/^\s*\/[a-zA-Z0-9_-]+\s*/, '');
+    autoGrowPrompt();
+    refresh();
+    promptInput.focus();
+  });
+
+  bar.append(pill, status, desc, clear);
+}
+
 function renderPopup() {
   composerPopup.replaceChildren();
   if (!popupItems.length) { closePopup(); return; }
@@ -1078,25 +1318,60 @@ function renderPopup() {
     const span = document.createElement('span');
     span.textContent = item.subtitle || '';
     btn.append(strong, span);
+    if (item.nativeCmd || item.action) {
+      const tag = document.createElement('em');
+      tag.className = 'popup-tag' + (item.action ? ' local' : '');
+      tag.textContent = item.action ? '本地快捷' : '原生指令';
+      btn.append(tag);
+    }
     btn.addEventListener('mousedown', (e) => { e.preventDefault(); void applyPopupItem(item); });
     composerPopup.append(btn);
   });
 }
 
+function runLocalCommandAction(action) {
+  if (action === 'clear') { void openThread(null); return true; }
+  if (action === 'code') { toggleWorkbench(); return true; }
+  if (action === 'terminal') { toggleTerminal(); return true; }
+  if (action === 'eco') { openEcoDialog('mcp'); return true; }
+  return false;
+}
+
 async function applyPopupItem(item) {
   if (popupMode === 'command' || popupMode === 'skill') {
-    if (item.action === 'clear') { closePopup(); promptInput.value = ''; void openThread(null); return; }
-    if (item.action === 'code') { closePopup(); promptInput.value = ''; toggleWorkbench(); return; }
-    if (item.action === 'terminal') { closePopup(); promptInput.value = ''; toggleTerminal(); return; }
-    if (item.action === 'eco') { closePopup(); promptInput.value = ''; openEcoDialog('mcp'); return; }
-    if (item.nativeCmd) {
-      promptInput.value = '/' + item.nativeCmd + ' ';
-    } else {
-      promptInput.value = item.prompt + '\n';
+    const val = promptInput.value;
+    const pos = promptInput.selectionStart ?? val.length;
+    const after = val.slice(pos);
+    if (item.action) {
+      closePopup();
+      if (item.action === 'clear') {
+        promptInput.value = '';
+      } else {
+        promptInput.value = after.replace(/^\s*/, '');
+      }
+      autoGrowPrompt();
+      refresh();
+      runLocalCommandAction(item.action);
+      return;
     }
-    closePopup();
-    refresh();
-    promptInput.focus();
+    if (item.nativeCmd) {
+      const rest = after.replace(/^\s*/, '');
+      const prefix = '/' + item.nativeCmd + ' ';
+      promptInput.value = prefix + rest;
+      closePopup();
+      autoGrowPrompt();
+      refresh();
+      promptInput.focus();
+      promptInput.setSelectionRange(prefix.length, prefix.length);
+    } else {
+      const rest = after.trimStart();
+      const inserted = item.prompt + (rest ? '\n' + rest : '\n');
+      promptInput.value = inserted;
+      closePopup();
+      autoGrowPrompt();
+      refresh();
+      promptInput.focus();
+    }
   } else if (popupMode === 'file') {
     const val = promptInput.value;
     const pos = promptInput.selectionStart;
@@ -1126,12 +1401,11 @@ async function updateComposerPopup() {
       subtitle: c.description || 'Antigravity 原生指令',
       nativeCmd: c.name
     }));
-    const localBuiltins = [
-      { title: '/code', subtitle: '打开或关闭代码工作台', action: 'code' },
-      { title: '/terminal', subtitle: '打开或关闭集成终端', action: 'terminal' },
-      { title: '/eco', subtitle: '打开社区生态与内核中心', action: 'eco' },
-      { title: '/clear', subtitle: '开始一个全新会话', action: 'clear' }
-    ];
+    const localBuiltins = LOCAL_COMMANDS.map((c) => ({
+      title: '/' + c.name,
+      subtitle: c.description,
+      action: c.action
+    }));
     popupMode = 'command';
     popupItems = [...nativeItems, ...localBuiltins].filter((item) =>
       item.title.slice(1).toLowerCase().includes(q) || (item.subtitle || '').toLowerCase().includes(q)
@@ -2128,15 +2402,23 @@ function updateConnPopover() {
 }
 
 function refresh() {
-  byId('send').disabled = !directory || busy || changing || (!promptInput.value.trim() && !attachments.length);
+  const hasDraft = Boolean(promptInput.value.trim() || attachments.length);
+  const sendBtn = byId('send');
+  sendBtn.disabled = !directory || changing || !hasDraft;
+  sendBtn.classList.toggle('queue-mode', busy);
+  sendBtn.title = busy
+    ? 'Enter 排队发送 · Ctrl + Enter 立即插队打断本轮'
+    : 'Enter 发送 · Shift + Enter 换行';
   byId('connect').disabled = changing || busy;
-  byId('folder').disabled = changing || busy;
+  byId('folder').disabled = changing;
   byId('cancel').hidden = !busy;
-  byId('new-session').disabled = changing || busy;
-  for (const button of byId('history').querySelectorAll('button')) button.disabled = busy || changing;
+  byId('new-session').disabled = changing;
+  for (const button of byId('history').querySelectorAll('button')) button.disabled = changing;
   for (const select of byId('configuration').querySelectorAll('select')) select.disabled = busy || changing;
   updateHeroStatusBar();
   updateConnPopover();
+  updateActiveCommandUI();
+  renderQueueBar();
 }
 
 function characterState(label) {
@@ -2171,10 +2453,11 @@ function updatePromptPlaceholder() {
 }
 
 function renderConfig(configs) {
+  activeOptions = Array.isArray(configs) ? configs : [];
   const group = byId('configuration');
   group.replaceChildren();
   currentModeConfig = null;
-  for (const option of configs) {
+  for (const option of activeOptions) {
     if (option.type !== 'select' || !option.options?.length) continue;
     if (option.category === 'mode' || option.id === 'mode') {
       currentModeConfig = option;
@@ -2204,7 +2487,7 @@ function renderConfig(configs) {
       updatePromptPlaceholder();
       changing = true;
       refresh();
-      try { await window.harness.configure(option.id, select.value); }
+      try { await window.harness.configure(option.id, select.value, current?.session || null); }
       catch (error) { select.value = option.currentValue; updatePromptPlaceholder(); notice(error); }
       finally { changing = false; updatePromptPlaceholder(); refresh(); }
     });
@@ -2224,17 +2507,30 @@ function addMessage(role, text = '', thumbs = []) {
   article.className = 'message ' + role;
   article.dataset.raw = text;
 
-  if (role === 'user' && thumbs.length) {
-    const row = document.createElement('div');
-    row.className = 'msg-thumbs';
-    for (const url of thumbs) {
-      const img = document.createElement('img');
-      img.src = url;
-      img.alt = '附件图片';
-      row.append(img);
+  if (role === 'user') {
+    if (thumbs.length) {
+      const row = document.createElement('div');
+      row.className = 'msg-thumbs';
+      for (const url of thumbs) {
+        const img = document.createElement('img');
+        img.src = url;
+        img.alt = '附件图片';
+        row.append(img);
+      }
+      article.append(row);
     }
-    article.append(row);
-    if (text) article.append(document.createTextNode(text));
+    if (text) {
+      const cmd = detectSlashCommand(text);
+      if (cmd && cmd.kind === 'native') {
+        const pill = document.createElement('span');
+        pill.className = 'msg-cmd-pill';
+        pill.textContent = '/' + cmd.name;
+        article.append(pill);
+        if (cmd.rest) article.append(document.createTextNode(cmd.rest));
+      } else {
+        article.append(document.createTextNode(text));
+      }
+    }
   } else if (role === 'agent' && text) {
     window.renderMarkdown(article, text);
   } else {
@@ -2347,11 +2643,21 @@ function startThinkingIndicator() {
   }, 100);
 }
 
+function triggerFinishGlow(el) {
+  if (!el) return;
+  el.classList.remove('just-done');
+  void el.offsetWidth;
+  el.classList.add('just-done');
+  setTimeout(() => el.classList.remove('just-done'), 1700);
+}
+
 function finishThinkingIndicator(autoCollapse = true) {
   if (!thoughtNode || thoughtDone) return;
   thoughtDone = true;
   clearThoughtTimer();
   thoughtNode.classList.remove('active');
+  thoughtNode.classList.add('done-glow');
+  triggerFinishGlow(thoughtNode);
   const sec = thoughtStartMs ? ((Date.now() - thoughtStartMs) / 1000).toFixed(1) : '';
   const hasText = Boolean(thoughtRaw.trim());
   thoughtNode.classList.toggle('empty-body', !hasText);
@@ -2407,9 +2713,13 @@ function showTool(update) {
   if (update.title) card.title.textContent = update.title;
   const labels = { pending: '等待', in_progress: '执行中', completed: '完成', failed: '失败' };
   if (update.status) {
+    const wasCompleted = card.node.classList.contains('completed');
+    const isRunning = update.status === 'pending' || update.status === 'in_progress';
     card.status.textContent = labels[update.status] ?? update.status;
+    card.node.classList.toggle('running', isRunning);
     card.node.classList.toggle('completed', update.status === 'completed');
     card.node.classList.toggle('failed', update.status === 'failed');
+    if (!wasCompleted && update.status === 'completed') triggerFinishGlow(card.node);
   }
   const parts = [];
   if (update.locations?.length) {
@@ -2436,27 +2746,236 @@ function showTool(update) {
   if (busy && !permissions.size) characterState(update.status === 'in_progress' ? '执行中' : '处理中');
 }
 
-function showPlan(update) {
-  const entries = update.entries ?? [];
-  if (!entries.length) return;
-  byId('empty').hidden = true;
-  if (!planNode || !planNode.isConnected) {
-    planNode = document.createElement('section');
-    planNode.className = 'plan-card';
-    stack.append(planNode);
+function clearPlanDock(persist = false) {
+  currentPlanEntries = null;
+  planPaused = false;
+  const dock = byId('plan-dock');
+  if (!dock) return;
+  dock.hidden = true;
+  dock.classList.remove('active', 'all-done', 'paused');
+  byId('plan-dock-list').replaceChildren();
+  byId('plan-dock-title').textContent = '目标与执行计划';
+  byId('plan-dock-count').textContent = '0 / 0';
+  const pauseBtn = byId('plan-dock-pause');
+  if (pauseBtn) { pauseBtn.textContent = '暂停'; pauseBtn.classList.remove('active'); }
+  if (persist) persistCurrentWorkstate();
+}
+
+byId('plan-dock-close').addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  byId('plan-dock').hidden = true;
+  persistCurrentWorkstate();
+});
+
+byId('plan-dock-clear').addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  clearPlanDock(true);
+});
+
+byId('plan-dock-pause').addEventListener('click', async (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  if (!currentPlanEntries?.length) return;
+  planPaused = !planPaused;
+  showPlan({ entries: currentPlanEntries });
+  if (planPaused) {
+    if (busy) {
+      drainAfterCancel = false;
+      byId('turn-status').textContent = '已暂停当前目标';
+      try { await window.harness.cancel(current?.session || null); } catch (err) { notice(err); }
+    }
+  } else {
+    const remaining = currentPlanEntries
+      .filter((it) => it.status !== 'completed' && it.status !== 'done')
+      .map((it, idx) => `${idx + 1}. ${it.content ?? it.title ?? ''}`)
+      .join('\n');
+    if (remaining && !busy) {
+      const resumeText = `请继续推进以下未完成的目标与计划步骤：\n${remaining}`;
+      void dispatchTurn({
+        id: crypto.randomUUID(),
+        userText: resumeText,
+        displayText: '▶ 继续推进当前目标与计划',
+        fullPrompt: resumeText,
+        thumbUrls: [],
+        imagePayload: []
+      });
+    }
   }
-  planNode.replaceChildren();
-  const h = document.createElement('h4');
-  h.textContent = '执行计划';
-  planNode.append(h);
-  const icons = { pending: '○', in_progress: '◐', completed: '●' };
-  for (const e of entries) {
+});
+
+byId('plan-dock-add').addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  const dock = byId('plan-dock');
+  const list = byId('plan-dock-list');
+  dock.open = true;
+  if (list.querySelector('.plan-add-row')) { list.querySelector('.plan-add-row input')?.focus(); return; }
+  const row = document.createElement('div');
+  row.className = 'plan-entry plan-add-row';
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'plan-inline-input inline-rename-input';
+  input.placeholder = '输入新步骤内容，Enter 添加，Esc 取消…';
+  row.append(input);
+  list.append(row);
+  input.focus();
+  let finished = false;
+  const done = (save) => {
+    if (finished) return;
+    finished = true;
+    const val = input.value.trim();
+    row.remove();
+    if (save && val) {
+      const next = [...(currentPlanEntries || []), { content: val, status: 'pending' }];
+      showPlan({ entries: next });
+    }
+  };
+  input.addEventListener('blur', () => done(true));
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') { ev.preventDefault(); done(true); }
+    if (ev.key === 'Escape') { ev.preventDefault(); done(false); }
+  });
+});
+
+function showPlan(update, { persist = true } = {}) {
+  const entries = (update?.entries ?? []).filter((e) => e && (e.content || e.title)).map((e) => ({
+    content: String(e.content ?? e.title ?? '').trim(),
+    status: e.status || 'pending'
+  }));
+  if (!entries.length) {
+    clearPlanDock(persist);
+    return;
+  }
+  currentPlanEntries = entries;
+  const dock = byId('plan-dock');
+  const list = byId('plan-dock-list');
+  const titleEl = byId('plan-dock-title');
+  const countEl = byId('plan-dock-count');
+  const pauseBtn = byId('plan-dock-pause');
+
+  const normStatus = (raw) => {
+    if (raw === 'done' || raw === 'completed') return 'completed';
+    if (raw === 'in_progress' || raw === 'running') return 'in_progress';
+    if (raw === 'failed' || raw === 'error') return 'failed';
+    return 'pending';
+  };
+
+  let doneCount = 0;
+  let activeText = '';
+  list.replaceChildren();
+  const icons = { pending: '○', in_progress: '●', completed: '✓', failed: '✕' };
+  const nextCycle = { pending: 'in_progress', in_progress: 'completed', completed: 'pending', failed: 'in_progress' };
+
+  entries.forEach((e, idx) => {
+    const st = normStatus(e.status);
+    e.status = st;
+    const label = e.content;
+    if (st === 'completed') doneCount++;
+    if (!activeText && st === 'in_progress') activeText = label;
     const row = document.createElement('div');
-    row.className = 'plan-entry ' + (e.status || 'pending');
-    row.textContent = `${icons[e.status] ?? '○'} ${e.content}`;
-    planNode.append(row);
+    row.className = 'plan-entry ' + st;
+
+    const iconBtn = document.createElement('button');
+    iconBtn.type = 'button';
+    iconBtn.className = 'plan-entry-icon-btn';
+    iconBtn.title = '点击切换步骤状态（待办 / 进行中 / 已完成）';
+    iconBtn.textContent = icons[st] ?? '○';
+    iconBtn.addEventListener('click', () => {
+      currentPlanEntries[idx].status = nextCycle[st] || 'pending';
+      showPlan({ entries: currentPlanEntries });
+    });
+
+    const textEl = document.createElement('span');
+    textEl.className = 'plan-entry-text';
+    textEl.textContent = label;
+
+    const startEdit = () => {
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'plan-inline-input inline-rename-input';
+      input.value = currentPlanEntries[idx].content;
+      textEl.replaceWith(input);
+      input.focus();
+      input.select();
+      let done = false;
+      const commit = (save) => {
+        if (done) return;
+        done = true;
+        const nextVal = input.value.trim();
+        if (save && nextVal) currentPlanEntries[idx].content = nextVal;
+        showPlan({ entries: currentPlanEntries });
+      };
+      input.addEventListener('blur', () => commit(true));
+      input.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') { ev.preventDefault(); commit(true); }
+        if (ev.key === 'Escape') { ev.preventDefault(); commit(false); }
+      });
+    };
+    textEl.addEventListener('dblclick', startEdit);
+
+    const acts = document.createElement('div');
+    acts.className = 'plan-entry-acts';
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'plan-mini-btn';
+    editBtn.title = '修改该步骤';
+    editBtn.textContent = '✎';
+    editBtn.addEventListener('click', startEdit);
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'plan-mini-btn del';
+    delBtn.title = '删除该步骤';
+    delBtn.textContent = '×';
+    delBtn.addEventListener('click', () => {
+      currentPlanEntries.splice(idx, 1);
+      showPlan({ entries: currentPlanEntries });
+    });
+
+    acts.append(editBtn, delBtn);
+    row.append(iconBtn, textEl, acts);
+    list.append(row);
+  });
+
+  const wasAllDone = dock.classList.contains('all-done');
+  const allDone = doneCount === entries.length;
+  if (allDone) planPaused = false;
+  dock.classList.toggle('active', !allDone && !planPaused);
+  dock.classList.toggle('paused', !allDone && planPaused);
+  dock.classList.toggle('all-done', allDone);
+  if (!wasAllDone && allDone) triggerFinishGlow(dock);
+
+  if (pauseBtn) {
+    pauseBtn.hidden = allDone;
+    pauseBtn.textContent = planPaused ? '继续' : '暂停';
+    pauseBtn.classList.toggle('active', planPaused);
   }
-  messages.scrollTop = messages.scrollHeight;
+  titleEl.textContent = allDone
+    ? '目标已完成'
+    : planPaused
+      ? '目标已暂停'
+      : activeText
+        ? `正在推进 · ${activeText}`
+        : '目标与执行计划';
+  countEl.textContent = `${doneCount} / ${entries.length}`;
+  dock.hidden = false;
+  if (!allDone) dock.open = true;
+  if (persist) persistCurrentWorkstate();
+}
+
+function seedGoalPlan(userText) {
+  const m = String(userText || '').trim().match(/^\/(goal|plan)\s+(.+)$/is);
+  if (!m) return;
+  const label = m[2].replace(/\s+/g, ' ').trim().slice(0, 120);
+  if (!label) return;
+  showPlan({
+    entries: [{
+      content: `${m[1].toLowerCase() === 'goal' ? '目标' : '计划'}：${label}`,
+      status: 'in_progress'
+    }]
+  });
 }
 
 function flushReplyRender() {
@@ -2468,6 +2987,13 @@ function flushReplyRender() {
   const following = messages.scrollHeight - messages.scrollTop <= messages.clientHeight + 56;
   reply.dataset.raw = replyRaw;
   window.renderMarkdown(reply, replyRaw);
+  const alert = classifySystemAlert(replyRaw);
+  reply.classList.toggle('alert-warning', Boolean(alert));
+  if (alert && !reply.dataset.alertShown) {
+    reply.dataset.alertShown = '1';
+    notice(alert.raw);
+    if (alert.isQuota && !isSmokeMode) void refreshUsageStats(true);
+  }
   if (following) messages.scrollTop = messages.scrollHeight;
 }
 
@@ -2483,7 +3009,7 @@ function scheduleReplyRender() {
   });
 }
 
-function showPermission(data) {
+function buildPermissionCard(data, targetSessionId = null) {
   const card = document.createElement('section');
   card.className = 'permission';
   const title = document.createElement('p');
@@ -2492,7 +3018,7 @@ function showPermission(data) {
   actions.className = 'permission-actions';
   const choose = async (id) => {
     for (const button of actions.children) button.disabled = true;
-    try { await window.harness.decide(data.id, id); }
+    try { await window.harness.decide(data.id, id, targetSessionId); }
     catch (error) {
       notice(error);
       for (const button of actions.children) button.disabled = false;
@@ -2514,12 +3040,166 @@ function showPermission(data) {
     card.append(paths);
   }
   card.append(actions);
+  return card;
+}
+
+function showPermission(data) {
+  const card = buildPermissionCard(data, current?.session || null);
   permissions.set(data.id, card);
   byId('permissions').append(card);
   characterState('等待确认');
+  updateHistory();
 }
 
-window.harness.subscribe(({ type, data }) => {
+function handleBackgroundAcpEvent(slot, type, data) {
+  if (type === 'turnFinished') {
+    if (slot.thoughtTimer) { clearInterval(slot.thoughtTimer); slot.thoughtTimer = null; }
+    if (slot.thoughtNode && !slot.thoughtDone) {
+      slot.thoughtDone = true;
+      slot.thoughtNode.classList.remove('active');
+      slot.thoughtNode.classList.add('done-glow');
+      const sec = slot.thoughtStartMs ? ((Date.now() - slot.thoughtStartMs) / 1000).toFixed(1) : '';
+      if (slot.thoughtLabelEl) {
+        slot.thoughtLabelEl.textContent = slot.thoughtRaw.trim()
+          ? (sec ? `已思考 ${sec}s · 思考链` : '思考过程')
+          : (sec ? `已思考 ${sec}s` : '已思考');
+      }
+      if (slot.thoughtTimeEl) slot.thoughtTimeEl.textContent = slot.thoughtRaw.trim() ? '点击展开/收起' : '';
+    }
+    if (slot.reply && slot.replyRaw) {
+      slot.reply.dataset.raw = slot.replyRaw;
+      window.renderMarkdown(slot.reply, slot.replyRaw);
+    }
+    slot.finishStreaming?.();
+    return;
+  }
+  if (type === 'config') {
+    slot.options = Array.isArray(data) ? data : [];
+    return;
+  }
+  if (type === 'update') {
+    if (data.sessionUpdate === 'agent_thought_chunk' && data.content?.type === 'text') {
+      if (!slot.thoughtNode || slot.thoughtDone) {
+        const details = document.createElement('details');
+        details.className = 'thought active';
+        const summary = document.createElement('summary');
+        const dot = document.createElement('i');
+        dot.className = 'thought-dot';
+        const label = document.createElement('span');
+        label.textContent = '正在思考…';
+        const timeEl = document.createElement('span');
+        timeEl.className = 'thought-time';
+        summary.append(dot, label, timeEl);
+        const body = document.createElement('div');
+        body.className = 'thought-body';
+        details.append(summary, body);
+        slot.stageEl.append(details);
+        slot.thoughtNode = details;
+        slot.thoughtBody = body;
+        slot.thoughtLabelEl = label;
+        slot.thoughtTimeEl = timeEl;
+        slot.thoughtRaw = '';
+        slot.thoughtDone = false;
+      }
+      slot.thoughtRaw += data.content.text;
+      slot.thoughtNode.classList.remove('empty-body');
+      window.renderMarkdown(slot.thoughtBody, slot.thoughtRaw);
+    }
+    if (data.sessionUpdate === 'agent_message_chunk' && data.content?.type === 'text') {
+      if (!slot.reply) {
+        const wrap = document.createElement('div');
+        wrap.className = 'message-wrap agent';
+        const article = document.createElement('article');
+        article.className = 'message agent';
+        wrap.append(article);
+        slot.stageEl.append(wrap);
+        slot.reply = article;
+        slot.replyRaw = '';
+      }
+      slot.replyRaw += data.content.text;
+      slot.reply.dataset.raw = slot.replyRaw;
+      window.renderMarkdown(slot.reply, slot.replyRaw);
+    }
+    if (data.sessionUpdate === 'plan' && data.entries?.length) {
+      slot.planEntries = data.entries;
+      slot.planHidden = false;
+    }
+    if (data.sessionUpdate === 'session_info_update' && data.title && slot.thread) {
+      slot.thread.title = data.title;
+      updateHistory();
+    }
+    if (data.sessionUpdate === 'tool_call' || data.sessionUpdate === 'tool_call_update') {
+      let card = slot.tools.get(data.toolCallId);
+      if (!card) {
+        const node = document.createElement('details');
+        node.className = 'tool';
+        const summary = document.createElement('summary');
+        const title = document.createElement('span');
+        const status = document.createElement('small');
+        const detail = document.createElement('pre');
+        detail.hidden = true;
+        summary.append(title, status);
+        node.append(summary, detail);
+        slot.stageEl.append(node);
+        card = { node, title, status, detail };
+        slot.tools.set(data.toolCallId, card);
+      }
+      if (data.title) card.title.textContent = data.title;
+      const labels = { pending: '等待', in_progress: '执行中', completed: '完成', failed: '失败' };
+      if (data.status) {
+        card.status.textContent = labels[data.status] ?? data.status;
+        card.node.classList.toggle('running', data.status === 'pending' || data.status === 'in_progress');
+        card.node.classList.toggle('completed', data.status === 'completed');
+        card.node.classList.toggle('failed', data.status === 'failed');
+      }
+    }
+    return;
+  }
+  if (type === 'sessionMigrated' && data?.newSessionId) {
+    if (slot.sessionId) slotBySessionId.delete(slot.sessionId);
+    slot.sessionId = data.newSessionId;
+    if (slot.thread) { slot.thread.session = data.newSessionId; slot.thread.remote = false; }
+    slotBySessionId.set(data.newSessionId, slot);
+    return;
+  }
+  if (type === 'permission') {
+    const card = buildPermissionCard(data, slot.sessionId);
+    slot.permissions.set(data.id, card);
+    slot.permEl.append(card);
+    updateHistory();
+    return;
+  }
+  if (type === 'permissionClosed') {
+    slot.permissions.get(data)?.remove();
+    slot.permissions.delete(data);
+    updateHistory();
+    return;
+  }
+  if (type === 'closed') {
+    for (const card of slot.permissions.values()) card.remove();
+    slot.permissions.clear();
+    slot.queue.length = 0;
+    slot.busy = false;
+    slot.connected = false;
+    updateHistory();
+  }
+}
+
+window.harness.subscribe(({ type, data, sessionId }) => {
+  // Route background session events to their own isolated slot without touching the active conversation!
+  if (sessionId && current?.session && sessionId !== current.session) {
+    const bgSlot = slotBySessionId.get(sessionId);
+    if (bgSlot) handleBackgroundAcpEvent(bgSlot, type, data);
+    return;
+  }
+  if (sessionId && !current?.session) {
+    const bgSlot = slotBySessionId.get(sessionId);
+    if (bgSlot) {
+      handleBackgroundAcpEvent(bgSlot, type, data);
+      return;
+    }
+  }
+
   if (type === 'turnFinished') {
     finishThinkingIndicator(true);
     flushReplyRender();
@@ -2568,6 +3248,7 @@ window.harness.subscribe(({ type, data }) => {
     }
     if (data.sessionUpdate === 'available_commands_update' && Array.isArray(data.availableCommands) && data.availableCommands.length) {
       acpCommands = data.availableCommands;
+      updateActiveCommandUI();
     }
     if (data.sessionUpdate === 'usage_update' && typeof data.used === 'number' && typeof data.size === 'number' && data.size > 0) {
       updateQuotaCard(data.used, data.size);
@@ -2579,6 +3260,7 @@ window.harness.subscribe(({ type, data }) => {
     }
   }
   if (type === 'sessionMigrated' && data?.newSessionId) {
+    if (current?.session) slotBySessionId.delete(current.session);
     if (current) {
       current.session = data.newSessionId;
       current.remote = false;
@@ -2593,15 +3275,19 @@ window.harness.subscribe(({ type, data }) => {
     permissions.get(data)?.remove();
     permissions.delete(data);
     if (busy && !permissions.size) characterState('处理中');
+    updateHistory();
   }
   if (type === 'closed') {
     for (const card of permissions.values()) card.remove();
     permissions.clear();
+    messageQueue.length = 0;
+    drainAfterCancel = false;
     busy = false;
     setConnection(false, current?.session ? '继续会话' : '连接 Antigravity');
     renderConfig([]);
     characterState('待机');
     if (data !== 'ACP 已关闭') notice(data);
+    updateHistory();
   }
 });
 
@@ -2643,9 +3329,25 @@ async function refreshGitStatus() {
   }
 }
 
+function normDirKey(dir) {
+  if (!dir || typeof dir !== 'string') return '';
+  return dir.replace(/[\\/]+$/, '').toLowerCase();
+}
+
+function registerProject(dir) {
+  if (!dir || typeof dir !== 'string') return;
+  const key = normDirKey(dir);
+  if (!key) return;
+  if (!savedProjects.some((p) => normDirKey(p) === key)) {
+    savedProjects.push(dir);
+    try { localStorage.setItem('hachimi-projects-v1', JSON.stringify(savedProjects.slice(-30))); } catch {}
+  }
+}
+
 function showDirectory(value) {
   const changed = directory !== value;
   directory = value;
+  if (value) registerProject(value);
   const folderName = directory ? directory.split(/[\\/]/).filter(Boolean).at(-1) || directory : '选择项目目录';
   byId('directory').textContent = folderName;
   byId('folder').title = directory || '选择或切换项目目录';
@@ -2718,38 +3420,247 @@ async function syncRemoteSessions() {
   }
 }
 
-async function send() {
-  if (byId('send').disabled) return;
-  closePopup();
+function renderQueueBar() {
+  const bar = byId('queue-bar');
+  if (!bar) return;
+  bar.replaceChildren();
+  bar.hidden = !messageQueue.length;
+  bar.classList.toggle('paused', queuePaused);
+  if (!messageQueue.length) return;
+
+  const head = document.createElement('div');
+  head.className = 'queue-head';
+  const headTitle = document.createElement('strong');
+  headTitle.textContent = queuePaused
+    ? `队列已暂停（${messageQueue.length} 条待发）`
+    : `插入 / 排队消息（${messageQueue.length} 条）`;
+  const headActs = document.createElement('div');
+  headActs.className = 'queue-head-acts';
+
+  const togglePause = document.createElement('button');
+  togglePause.type = 'button';
+  togglePause.className = 'plan-act-btn' + (queuePaused ? ' active' : '');
+  togglePause.textContent = queuePaused ? '▶ 继续队列' : '⏸ 暂停队列';
+  togglePause.addEventListener('click', () => {
+    queuePaused = !queuePaused;
+    persistCurrentWorkstate();
+    renderQueueBar();
+    if (!queuePaused && !busy && connected && !changing && messageQueue.length) {
+      const next = messageQueue.shift();
+      persistCurrentWorkstate();
+      renderQueueBar();
+      if (next) void dispatchTurn(next);
+    }
+  });
+
+  const clearAll = document.createElement('button');
+  clearAll.type = 'button';
+  clearAll.className = 'plan-act-btn danger';
+  clearAll.textContent = '清空';
+  clearAll.addEventListener('click', () => {
+    messageQueue.length = 0;
+    queuePaused = false;
+    persistCurrentWorkstate();
+    renderQueueBar();
+  });
+
+  headActs.append(togglePause, clearAll);
+  head.append(headTitle, headActs);
+  bar.append(head);
+
+  messageQueue.forEach((item, idx) => {
+    const row = document.createElement('div');
+    row.className = 'queue-item';
+    const badge = document.createElement('span');
+    badge.className = 'queue-badge';
+    badge.textContent = queuePaused ? `已暂停 #${idx + 1}` : (busy ? `排队 #${idx + 1}` : `待发送 #${idx + 1}`);
+    const text = document.createElement('span');
+    text.className = 'queue-text';
+    text.textContent = item.displayText || '[图片]';
+    text.title = item.displayText || '[图片]';
+
+    const startInlineEdit = () => {
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'plan-inline-input inline-rename-input';
+      input.value = item.userText || item.displayText || '';
+      text.replaceWith(input);
+      input.focus();
+      input.select();
+      let done = false;
+      const commit = (save) => {
+        if (done) return;
+        done = true;
+        const val = input.value.trim();
+        if (save && val) {
+          item.userText = val;
+          item.displayText = val;
+          item.fullPrompt = val;
+          persistCurrentWorkstate();
+        }
+        renderQueueBar();
+      };
+      input.addEventListener('blur', () => commit(true));
+      input.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') { ev.preventDefault(); commit(true); }
+        if (ev.key === 'Escape') { ev.preventDefault(); commit(false); }
+      });
+    };
+    text.addEventListener('dblclick', startInlineEdit);
+
+    const acts = document.createElement('div');
+    acts.className = 'queue-acts';
+
+    const steer = document.createElement('button');
+    steer.type = 'button';
+    steer.className = 'queue-btn steer';
+    steer.textContent = busy ? '立即插队' : '立即发送';
+    steer.title = busy ? '打断当前回复并立即发送此消息' : '立即发送此消息';
+    steer.addEventListener('click', () => void triggerQueuedItem(item.id));
+
+    const mod = document.createElement('button');
+    mod.type = 'button';
+    mod.className = 'queue-btn';
+    mod.textContent = '修改';
+    mod.title = '行内直接修改内容';
+    mod.addEventListener('click', startInlineEdit);
+
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.className = 'queue-btn';
+    edit.textContent = '收回';
+    edit.title = '放回输入框继续编辑';
+    edit.addEventListener('click', () => {
+      const i = messageQueue.findIndex((q) => q.id === item.id);
+      if (i < 0) return;
+      const [removed] = messageQueue.splice(i, 1);
+      promptInput.value = promptInput.value ? `${removed.userText}\n${promptInput.value}` : removed.userText;
+      autoGrowPrompt();
+      persistCurrentWorkstate();
+      refresh();
+      promptInput.focus();
+    });
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'queue-btn';
+    del.textContent = '×';
+    del.title = '删除该排队消息';
+    del.addEventListener('click', () => {
+      const i = messageQueue.findIndex((q) => q.id === item.id);
+      if (i >= 0) messageQueue.splice(i, 1);
+      persistCurrentWorkstate();
+      renderQueueBar();
+    });
+
+    acts.append(steer, mod, edit, del);
+    row.append(badge, text, acts);
+    bar.append(row);
+  });
+}
+
+async function triggerQueuedItem(itemId) {
+  const idx = messageQueue.findIndex((q) => q.id === itemId);
+  if (idx < 0) return;
+  if (idx > 0) {
+    const [picked] = messageQueue.splice(idx, 1);
+    messageQueue.unshift(picked);
+  }
+  renderQueueBar();
+  if (busy) {
+    drainAfterCancel = true;
+    byId('turn-status').textContent = '正在插队打断当前回复…';
+    try { await window.harness.cancel(current?.session || null); } catch (err) { notice(err); }
+  } else {
+    const next = messageQueue.shift();
+    renderQueueBar();
+    if (next) void dispatchTurn(next);
+  }
+}
+
+function captureComposerPayload() {
   const userText = promptInput.value.trim();
   const textAtts = attachments.filter((a) => a.type === 'text');
   const imgAtts = attachments.filter((a) => a.type === 'image');
   const fullPrompt = [...textAtts.map((a) => a.content), userText].filter(Boolean).join('\n\n');
-  if (!fullPrompt && !imgAtts.length) return;
-  if (!connected && !await connect()) return;
-
+  if (!fullPrompt && !imgAtts.length) return null;
   const displayText = textAtts.length
     ? `[附件: ${textAtts.map((a) => a.label).join(', ')}]\n${userText}`
     : userText;
-  const thumbUrls = imgAtts.map((a) => a.previewUrl).filter(Boolean);
-  const imagePayload = imgAtts.map((a) => ({ data: a.data, mimeType: a.mimeType }));
+  return {
+    id: crypto.randomUUID(),
+    userText,
+    displayText,
+    fullPrompt,
+    thumbUrls: imgAtts.map((a) => a.previewUrl).filter(Boolean),
+    imagePayload: imgAtts.map((a) => ({ data: a.data, mimeType: a.mimeType }))
+  };
+}
+
+async function send(interruptNow = false) {
+  if (byId('send').disabled) return;
+  closePopup();
+  const localCmd = !attachments.length ? detectSlashCommand(promptInput.value) : null;
+  if (localCmd && localCmd.kind === 'local' && !localCmd.rest.trim()) {
+    promptInput.value = '';
+    autoGrowPrompt();
+    refresh();
+    runLocalCommandAction(localCmd.action);
+    return;
+  }
+  const payload = captureComposerPayload();
+  if (!payload) return;
 
   promptInput.value = '';
   autoGrowPrompt();
   attachments.length = 0;
   renderAttachments();
   notice();
+
+  if (busy) {
+    if (interruptNow) {
+      messageQueue.unshift(payload);
+      queuePaused = false;
+      drainAfterCancel = true;
+      persistCurrentWorkstate();
+      renderQueueBar();
+      byId('turn-status').textContent = '正在插队打断当前回复…';
+      try { await window.harness.cancel(current?.session || null); } catch (err) { notice(err); }
+    } else {
+      messageQueue.push(payload);
+      persistCurrentWorkstate();
+      renderQueueBar();
+    }
+    refresh();
+    return;
+  }
+
+  persistCurrentWorkstate();
+  return dispatchTurn(payload);
+}
+
+async function dispatchTurn(payload) {
+  if (!connected && !await connect()) {
+    messageQueue.unshift(payload);
+    renderQueueBar();
+    return;
+  }
+
+  const runThread = current;
+  const runSessionId = current?.session || null;
+
+  notice();
   reply = null;
   replyRaw = '';
-  planNode = null;
   resetThoughtState();
+  seedGoalPlan(payload.userText);
 
-  addMessage('user', displayText, thumbUrls);
-  if (!current.turns.length) {
-    current.title = (userText || displayText || '图片对话').replace(/\s+/g, ' ').slice(0, 46);
+  addMessage('user', payload.displayText, payload.thumbUrls);
+  if (!runThread.turns.length) {
+    runThread.title = (payload.userText || payload.displayText || '图片对话').replace(/\s+/g, ' ').slice(0, 46);
   }
-  const turn = { user: displayText || '[图片]', assistant: '' };
-  current.turns.push(turn);
+  const turn = { user: payload.displayText || '[图片]', assistant: '' };
+  runThread.turns.push(turn);
   updateHistory();
 
   busy = true;
@@ -2758,25 +3669,61 @@ async function send() {
   byId('turn-status').textContent = '正在思考…';
   refresh();
 
+  let stopReason = '';
   const streamed = new Promise((resolve) => { finishStreaming = resolve; });
   try {
-    const response = await window.harness.send(fullPrompt, imagePayload);
+    const response = await window.harness.send(payload.fullPrompt, payload.imagePayload, runSessionId);
     await streamed;
-    if (response.stopReason === 'cancelled') byId('turn-status').textContent = '已停止';
-    else byId('turn-status').textContent = response.stopReason === 'end_turn' ? '' : '本轮结束';
+    stopReason = response?.stopReason || '';
+    if (current === runThread) {
+      if (stopReason === 'cancelled') {
+        byId('turn-status').textContent = drainAfterCancel ? '已插队切换新消息' : '已停止';
+      } else {
+        byId('turn-status').textContent = stopReason === 'end_turn' ? '' : '本轮结束';
+      }
+    }
   } catch (error) {
-    notice(error);
-    byId('turn-status').textContent = '请求失败';
+    if (current === runThread) {
+      notice(error);
+      byId('turn-status').textContent = '请求失败';
+    }
   } finally {
-    finishThinkingIndicator(true);
-    finishStreaming = null;
-    busy = false;
-    turn.assistant = replyRaw || reply?.textContent || '';
-    updateHistory();
-    characterState(turn.assistant ? '完成' : '待机');
-    void refreshGitStatus();
-    if (!isSmokeMode) void refreshUsageStats(true);
-    refresh();
+    const isStillActive = current === runThread;
+    if (isStillActive) {
+      finishThinkingIndicator(true);
+      finishStreaming = null;
+      busy = false;
+      turn.assistant = replyRaw || reply?.textContent || '';
+      updateHistory();
+      characterState(turn.assistant ? '完成' : '待机');
+      void refreshGitStatus();
+      if (!isSmokeMode) void refreshUsageStats(true);
+      const shouldDrain = !queuePaused && messageQueue.length > 0 && connected && !changing && (stopReason !== 'cancelled' || drainAfterCancel);
+      drainAfterCancel = false;
+      refresh();
+      if (shouldDrain) {
+        const next = messageQueue.shift();
+        persistCurrentWorkstate();
+        renderQueueBar();
+        if (next) setTimeout(() => void dispatchTurn(next), 30);
+      }
+    } else {
+      // Finished in background while user is working in another session/project!
+      const bgSlot = liveSlots.get(runThread.id) || (runSessionId ? slotBySessionId.get(runSessionId) : null);
+      if (bgSlot) {
+        bgSlot.busy = false;
+        bgSlot.finishStreaming = null;
+        bgSlot.turnStatus = stopReason === 'cancelled' ? '已停止' : '';
+        turn.assistant = bgSlot.replyRaw || bgSlot.reply?.textContent || '';
+      }
+      if (runThread.id) {
+        const meta = getMeta(runThread.id);
+        sessionMeta[runThread.id] = { ...meta, unread: true };
+        saveSessionMeta();
+      }
+      if (!isSmokeMode) void refreshUsageStats(true);
+      updateHistory();
+    }
   }
 }
 
@@ -2880,6 +3827,73 @@ byId('toggle-archived').addEventListener('click', () => {
   updateHistory();
 });
 
+function getThreadRuntimeStatus(thread) {
+  if (current && (thread.id === current.id || (thread.session && thread.session === current.session))) {
+    return { running: busy, waitingPerm: permissions.size > 0 };
+  }
+  const slot = liveSlots.get(thread.id) || (thread.session ? slotBySessionId.get(thread.session) : null);
+  if (slot) return { running: Boolean(slot.busy), waitingPerm: slot.permissions.size > 0 };
+  return { running: false, waitingPerm: false };
+}
+
+function renderSessionRow(thread) {
+  const m = getMeta(thread.id);
+  const displayTitle = m.title || thread.title;
+  const isSelected = Boolean(current && (thread.id === current.id || (thread.session && thread.session === current.session)));
+  const rt = getThreadRuntimeStatus(thread);
+
+  const rowWrap = document.createElement('div');
+  rowWrap.className = 'history-item' + (isSelected ? ' selected' : '') + (rt.running ? ' running' : '');
+  rowWrap.dataset.sid = thread.id;
+
+  const item = document.createElement('button');
+  item.className = 'history-row';
+  item.type = 'button';
+  item.title = thread.directory ? `${displayTitle}\n${thread.directory}` : displayTitle;
+  const icon = document.createElement('span');
+  icon.textContent = m.pinned ? '★' : (thread.remote ? '✦' : '◆');
+  icon.setAttribute('aria-hidden', 'true');
+  const title = document.createElement('strong');
+  title.textContent = displayTitle;
+  item.append(icon, title);
+
+  if (rt.waitingPerm) {
+    const dot = document.createElement('i');
+    dot.className = 'history-perm-dot';
+    dot.title = '等待权限确认';
+    item.append(dot);
+  } else if (rt.running) {
+    const dot = document.createElement('i');
+    dot.className = 'history-running-dot';
+    dot.title = '后台任务运行中';
+    item.append(dot);
+  } else if (m.unread) {
+    const dot = document.createElement('i');
+    dot.className = 'history-unread-dot';
+    dot.title = '有新完成的回复';
+    item.append(dot);
+  }
+
+  item.addEventListener('click', () => {
+    if (m.unread) { sessionMeta[thread.id] = { ...m, unread: false }; saveSessionMeta(); }
+    if (thread.remote) void openRemoteSession(thread);
+    else void openThread(thread).catch(notice);
+  });
+
+  const more = document.createElement('button');
+  more.type = 'button';
+  more.className = 'history-more';
+  more.title = '会话操作（重命名 / 置顶 / 未读 / 导出 / 归档 / 删除）';
+  more.textContent = '⋯';
+  more.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openSessionMenu(thread, more);
+  });
+
+  rowWrap.append(item, more);
+  return rowWrap;
+}
+
 function updateHistory() {
   const curMeta = current ? getMeta(current.id) : {};
   byId('session-title').textContent = curMeta.title || current?.title || '新会话';
@@ -2890,13 +3904,15 @@ function updateHistory() {
 
   const merged = [];
   const seenSessions = new Set();
+  const seenIds = new Set();
   for (const rs of remoteSessions) {
     if (!rs.sessionId || seenSessions.has(rs.sessionId)) continue;
     seenSessions.add(rs.sessionId);
+    seenIds.add(rs.sessionId);
     merged.push({
       id: rs.sessionId,
       session: rs.sessionId,
-      title: rs.title || 'Antigravity 会话',
+      title: rs.title || '未命名会话',
       directory: rs.directory,
       updatedAt: rs.updatedAt,
       remote: true,
@@ -2904,8 +3920,17 @@ function updateHistory() {
     });
   }
   for (const t of threads) {
-    if (t.session && seenSessions.has(t.session)) continue;
+    if ((t.session && seenSessions.has(t.session)) || seenIds.has(t.id)) continue;
+    seenIds.add(t.id);
+    if (t.session) seenSessions.add(t.session);
     merged.push(t);
+  }
+  // Also include any live background running sessions not yet persisted in threads
+  for (const slot of liveSlots.values()) {
+    const t = slot.thread;
+    if (!t || seenIds.has(t.id) || (t.session && seenSessions.has(t.session))) continue;
+    seenIds.add(t.id);
+    merged.unshift(t);
   }
 
   const filter = byId('history-search').value.trim().toLowerCase();
@@ -2918,91 +3943,273 @@ function updateHistory() {
     return !filter || title.includes(filter) || (t.directory || '').toLowerCase().includes(filter);
   });
 
-  // Sort pinned to top
-  visible.sort((a, b) => Number(Boolean(getMeta(b.id).pinned)) - Number(Boolean(getMeta(a.id).pinned)));
   byId('history-count').textContent = String(visible.length);
-
   const list = byId('history');
   list.replaceChildren();
 
-  const groups = new Map();
-  for (const thread of visible) {
-    const m = getMeta(thread.id);
-    const project = m.pinned
-      ? '已置顶'
-      : thread.directory
-        ? (thread.directory.split(/[\\/]/).filter(Boolean).at(-1) || thread.directory)
-        : '其他会话';
-    if (!groups.has(project)) groups.set(project, []);
-    groups.get(project).push(thread);
+  // 1. Pinned conversations section (if any)
+  const pinned = visible.filter((t) => getMeta(t.id).pinned);
+  const unpinned = visible.filter((t) => !getMeta(t.id).pinned);
+  if (pinned.length) {
+    const hdr = document.createElement('div');
+    hdr.className = 'history-group-title';
+    hdr.textContent = '★ 已置顶';
+    list.append(hdr);
+    for (const thread of pinned) list.append(renderSessionRow(thread));
   }
 
-  for (const [project, items] of groups) {
-    if (groups.size > 1 || items.some((x) => x.remote) || project === '已置顶') {
-      const hdr = document.createElement('div');
-      hdr.className = 'history-group-title';
-      hdr.textContent = project;
-      list.append(hdr);
+  // 2. Group by Project Folder (big unit) -> Conversations (small unit)
+  const projectMap = new Map(); // normDirKey -> { dir, label, items: [] }
+  const ensureProject = (dir) => {
+    const key = normDirKey(dir) || '__other__';
+    if (!projectMap.has(key)) {
+      const label = dir ? (dir.split(/[\\/]/).filter(Boolean).at(-1) || dir) : '其他会话';
+      projectMap.set(key, { dir: dir || '', label, items: [] });
     }
-    for (const thread of items) {
-      const m = getMeta(thread.id);
-      const displayTitle = m.title || thread.title;
-      const isSelected = Boolean(current && (thread.id === current.id || (thread.session && thread.session === current.session)));
-      const rowWrap = document.createElement('div');
-      rowWrap.className = 'history-item' + (isSelected ? ' selected' : '');
-      rowWrap.dataset.sid = thread.id;
+    return projectMap.get(key);
+  };
+  if (directory && !filter) ensureProject(directory);
+  for (const p of savedProjects) {
+    if (!filter || p.toLowerCase().includes(filter)) ensureProject(p);
+  }
+  for (const thread of unpinned) {
+    ensureProject(thread.directory).items.push(thread);
+  }
 
-      const item = document.createElement('button');
-      item.className = 'history-row';
-      item.type = 'button';
-      item.title = thread.directory ? `${displayTitle}\n${thread.directory}` : displayTitle;
-      const icon = document.createElement('span');
-      icon.textContent = m.pinned ? '★' : (thread.remote ? '✦' : '◆');
-      icon.setAttribute('aria-hidden', 'true');
-      const title = document.createElement('strong');
-      title.textContent = displayTitle;
-      item.append(icon, title);
-      if (m.unread) {
-        const dot = document.createElement('i');
-        dot.className = 'history-unread-dot';
-        item.append(dot);
-      }
-      item.addEventListener('click', () => {
-        if (m.unread) { sessionMeta[thread.id] = { ...m, unread: false }; saveSessionMeta(); }
-        if (thread.remote) void openRemoteSession(thread);
-        else void openThread(thread).catch(notice);
-      });
+  for (const proj of projectMap.values()) {
+    if (!proj.items.length && !proj.dir) continue;
+    const details = document.createElement('details');
+    details.className = 'project-group';
+    details.open = true;
 
-      const more = document.createElement('button');
-      more.type = 'button';
-      more.className = 'history-more';
-      more.title = '会话操作（重命名 / 置顶 / 未读 / 导出 / 归档 / 删除）';
-      more.textContent = '⋯';
-      more.addEventListener('click', (e) => {
+    const head = document.createElement('summary');
+    head.className = 'project-group-head';
+    head.title = proj.dir || proj.label;
+    head.innerHTML = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/></svg>';
+    const nameEl = document.createElement('span');
+    nameEl.className = 'project-group-name';
+    nameEl.textContent = proj.label;
+    const countEl = document.createElement('span');
+    countEl.className = 'project-group-count';
+    countEl.textContent = String(proj.items.length);
+    head.append(nameEl, countEl);
+
+    if (proj.dir) {
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'project-new-btn';
+      addBtn.title = `在项目「${proj.label}」中新建独立会话`;
+      addBtn.textContent = '+';
+      addBtn.addEventListener('click', (e) => {
+        e.preventDefault();
         e.stopPropagation();
-        openSessionMenu(thread, more);
+        void newSessionInProject(proj.dir);
       });
-
-      rowWrap.append(item, more);
-      list.append(rowWrap);
+      head.append(addBtn);
     }
+
+    const body = document.createElement('div');
+    body.className = 'project-group-items';
+    if (!proj.items.length) {
+      const hint = document.createElement('div');
+      hint.className = 'project-empty';
+      hint.textContent = '点右侧 + 开始新会话';
+      body.append(hint);
+    } else {
+      for (const thread of proj.items) body.append(renderSessionRow(thread));
+    }
+
+    details.append(head, body);
+    list.append(details);
   }
   refresh();
 }
 
+function saveActiveToSlot() {
+  if (!current) return;
+  const hasNodes = Boolean(stack.querySelector('.message-wrap,.tool,.thought'));
+  if (!busy && !connected && !hasNodes && !permissions.size && !messageQueue.length) return;
+
+  const existing = liveSlots.get(current.id) || (current.session ? slotBySessionId.get(current.session) : null);
+  const stageEl = existing?.stageEl || document.createElement('div');
+  const permEl = existing?.permEl || document.createElement('div');
+  stageEl.replaceChildren();
+  permEl.replaceChildren();
+  for (const el of [...stack.querySelectorAll('.message-wrap,.tool,.thought,.plan-card')]) {
+    stageEl.append(el);
+  }
+  for (const card of [...byId('permissions').children]) {
+    permEl.append(card);
+  }
+
+  const slot = {
+    id: current.id,
+    thread: current,
+    sessionId: current.session || null,
+    directory: current.directory || directory,
+    connected,
+    busy,
+    options: [...activeOptions],
+    tier: connMeta.tier || '',
+    stageEl,
+    permEl,
+    reply,
+    replyRaw,
+    replyRaf,
+    replayUserNode,
+    replayUserRaw,
+    thoughtNode,
+    thoughtBody,
+    thoughtLabelEl,
+    thoughtTimeEl,
+    thoughtRaw,
+    thoughtStartMs,
+    thoughtTimer,
+    thoughtDone,
+    tools: new Map(tools),
+    permissions: new Map(permissions),
+    planEntries: currentPlanEntries,
+    planPaused,
+    planHidden: byId('plan-dock').hidden,
+    queue: [...messageQueue],
+    queuePaused,
+    drainAfterCancel,
+    turnStatus: byId('turn-status').textContent,
+    finishStreaming
+  };
+
+  liveSlots.set(slot.id, slot);
+  if (slot.sessionId) slotBySessionId.set(slot.sessionId, slot);
+
+  // Detach active pointers WITHOUT killing background timers or DOM nodes!
+  reply = null;
+  replyRaw = '';
+  replyRaf = 0;
+  replayUserNode = null;
+  replayUserRaw = '';
+  thoughtNode = null;
+  thoughtBody = null;
+  thoughtLabelEl = null;
+  thoughtTimeEl = null;
+  thoughtRaw = '';
+  thoughtStartMs = 0;
+  thoughtTimer = null;
+  thoughtDone = false;
+  tools.clear();
+  permissions.clear();
+  messageQueue.length = 0;
+  drainAfterCancel = false;
+  finishStreaming = null;
+  busy = false;
+  connected = false;
+}
+
+function restoreSlotToActive(slot) {
+  current = slot.thread;
+  reply = slot.reply;
+  replyRaw = slot.replyRaw;
+  replyRaf = slot.replyRaf;
+  replayUserNode = slot.replayUserNode;
+  replayUserRaw = slot.replayUserRaw;
+  thoughtNode = slot.thoughtNode;
+  thoughtBody = slot.thoughtBody;
+  thoughtLabelEl = slot.thoughtLabelEl;
+  thoughtTimeEl = slot.thoughtTimeEl;
+  thoughtRaw = slot.thoughtRaw;
+  thoughtStartMs = slot.thoughtStartMs;
+  thoughtTimer = slot.thoughtTimer;
+  thoughtDone = slot.thoughtDone;
+  tools.clear();
+  for (const [k, v] of slot.tools) tools.set(k, v);
+  permissions.clear();
+  for (const [k, v] of slot.permissions) permissions.set(k, v);
+  messageQueue.length = 0;
+  messageQueue.push(...slot.queue);
+  queuePaused = Boolean(slot.queuePaused);
+  planPaused = Boolean(slot.planPaused);
+  drainAfterCancel = slot.drainAfterCancel;
+  finishStreaming = slot.finishStreaming;
+  busy = slot.busy;
+  connected = slot.connected;
+
+  stack.querySelectorAll('.message-wrap,.tool,.thought,.plan-card').forEach((el) => el.remove());
+  for (const el of [...slot.stageEl.children]) stack.append(el);
+  byId('permissions').replaceChildren(...slot.permEl.children);
+  byId('empty').hidden = Boolean(stack.querySelector('.message-wrap,.tool,.thought'));
+  byId('turn-status').textContent = slot.turnStatus || '';
+
+  if (slot.planEntries?.length) {
+    showPlan({ entries: slot.planEntries }, { persist: false });
+    byId('plan-dock').hidden = Boolean(slot.planHidden);
+  } else {
+    clearPlanDock(false);
+  }
+
+  connMeta.tier = slot.tier || connMeta.tier;
+  const tierSuffix = connMeta.tier ? ` · ${connMeta.tier}` : ' 已连接';
+  setConnection(connected, connected ? `${connMeta.agent}${tierSuffix}` : (current?.session ? '继续会话' : '连接 Antigravity'));
+  renderConfig(slot.options || []);
+  characterState(permissions.size ? '等待确认' : (busy ? '处理中' : '待机'));
+  messages.scrollTop = messages.scrollHeight;
+}
+
+async function newSessionInProject(projectDir) {
+  if (changing) return;
+  if (projectDir) {
+    registerProject(projectDir);
+    try { showDirectory(await window.harness.restoreWorkspace(projectDir)); } catch { showDirectory(projectDir); }
+  }
+  await openThread(null, projectDir || directory);
+}
+
+function draftKeyOf(t) {
+  return t?.session || t?.id || '__new__';
+}
+
 async function openRemoteSession(remote) {
-  if (busy || changing) return;
-  if (current?.session === remote.session && connected) return;
+  if (changing) return;
+  if (current?.session === remote.session && (connected || busy)) return;
+
+  if (current) {
+    sessionDrafts.set(draftKeyOf(current), promptInput.value);
+    persistCurrentWorkstate();
+    saveActiveToSlot();
+  }
+
+  // Instant 0ms restore if this session is already live in memory (e.g. running in background!)
+  const existingSlot = liveSlots.get(remote.session) || slotBySessionId.get(remote.session);
+  if (existingSlot) {
+    restoreSlotToActive(existingSlot);
+    promptInput.value = sessionDrafts.get(draftKeyOf(current)) ?? '';
+    autoGrowPrompt();
+    if (existingSlot.directory) {
+      try { showDirectory(await window.harness.restoreWorkspace(existingSlot.directory)); } catch {}
+    }
+    updateHistory();
+    if (existingSlot.connected && existingSlot.sessionId) {
+      await window.harness.connect(existingSlot.sessionId, existingSlot.directory || directory, 'load', true).catch(() => {});
+    }
+    promptInput.focus();
+    return;
+  }
 
   current = { id: remote.session, session: remote.session, title: remote.title, directory: remote.directory, turns: [], remote: true };
   reply = null;
   replyRaw = '';
   replayUserNode = null;
   replayUserRaw = '';
+  messageQueue.length = 0;
+  drainAfterCancel = false;
+  renderQueueBar();
+  clearPlanDock();
   resetThoughtState();
   tools.clear();
+  permissions.clear();
+  byId('permissions').replaceChildren();
   stack.querySelectorAll('.message-wrap,.tool,.thought,.plan-card').forEach((element) => element.remove());
-  promptInput.value = '';
+  promptInput.value = sessionDrafts.get(draftKeyOf(current)) ?? '';
+  restorePersistedWorkstate(workstateKey(current), { restoreDraft: !promptInput.value });
+  autoGrowPrompt();
   attachments.length = 0;
   renderAttachments();
   notice();
@@ -3034,7 +4241,7 @@ async function openRemoteSession(remote) {
   }
   updateHistory();
 
-  // 2. Reuse warm ACP process to attach session/load without killing agy.exe!
+  // 2. Reuse idle warm ACP process (or spawn independent one if another session is busy!)
   const ok = await connect('load', hasLocal);
   if (ok && !stack.querySelector('.message-wrap')) {
     byId('empty').hidden = false;
@@ -3045,27 +4252,70 @@ async function openRemoteSession(remote) {
   promptInput.focus();
 }
 
-async function openThread(thread) {
-  if (busy || changing || (thread && thread === current) || (thread?.directory && thread.directory !== directory && !canLeaveWorkspace())) return;
-  const keepWarmNew = !thread && connected && !isSmokeMode && !isLiveMode;
-  if (!keepWarmNew) {
+async function openThread(thread, targetDirectory = null) {
+  if (changing || (thread && thread === current) || (thread?.directory && thread.directory !== directory && !canLeaveWorkspace())) return;
+  const prevThread = current;
+  const prevBusy = busy;
+  const prevConnected = connected;
+
+  if (prevThread) {
+    if (thread) sessionDrafts.set(draftKeyOf(prevThread), promptInput.value);
+    persistCurrentWorkstate(workstateKey(prevThread));
+    saveActiveToSlot();
+  }
+
+  // Instant 0ms restore if switching back to a live/background session slot!
+  if (thread) {
+    const existingSlot = liveSlots.get(thread.id) || (thread.session ? slotBySessionId.get(thread.session) : null);
+    if (existingSlot) {
+      restoreSlotToActive(existingSlot);
+      promptInput.value = sessionDrafts.get(draftKeyOf(thread)) ?? '';
+      autoGrowPrompt();
+      if (thread.directory) {
+        try { showDirectory(await window.harness.restoreWorkspace(thread.directory)); } catch {}
+      }
+      if (existingSlot.connected && existingSlot.sessionId) {
+        await window.harness.connect(existingSlot.sessionId, existingSlot.directory || directory, 'auto', true).catch(() => {});
+      }
+      updateHistory();
+      promptInput.focus();
+      return;
+    }
+  }
+
+  // Never kill a busy background session! Only disconnect an idle previous session in smoke mode.
+  const keepWarmNew = !thread && (prevConnected || prevBusy) && !isSmokeMode && !isLiveMode;
+  if (!keepWarmNew && !prevBusy && prevThread?.session && isSmokeMode && !thread) {
     changing = true;
     refresh();
-    try { await window.harness.disconnect(); }
+    try { await window.harness.disconnect(prevThread.session); }
+    catch {}
     finally { changing = false; }
   }
+
   current = thread;
   reply = null;
   replyRaw = '';
-  planNode = null;
+  busy = false;
+  connected = false;
+  messageQueue.length = 0;
+  drainAfterCancel = false;
+  renderQueueBar();
+  clearPlanDock();
   resetThoughtState();
   tools.clear();
+  permissions.clear();
+  byId('permissions').replaceChildren();
   stack.querySelectorAll('.message-wrap,.tool,.thought,.plan-card').forEach((element) => element.remove());
   byId('empty').hidden = false;
-  promptInput.value = '';
+  // Clicking "+ 新建会话" (thread === null) preserves any unsent draft & attachments the user already typed!
+  if (thread) {
+    promptInput.value = sessionDrafts.get(draftKeyOf(thread)) ?? '';
+    attachments.length = 0;
+    renderAttachments();
+    restorePersistedWorkstate(workstateKey(thread), { restoreDraft: !promptInput.value });
+  }
   autoGrowPrompt();
-  attachments.length = 0;
-  renderAttachments();
   notice();
   byId('turn-status').textContent = '';
   for (const turn of thread?.turns ?? []) {
@@ -3073,13 +4323,20 @@ async function openThread(thread) {
     if (turn.assistant) addMessage('agent', turn.assistant);
   }
   if (thread?.directory) showDirectory(await window.harness.restoreWorkspace(thread.directory));
-  else if (!keepWarmNew) await window.harness.initial().then(({ directory: initial }) => showDirectory(initial));
+  else if (targetDirectory) {
+    try { showDirectory(await window.harness.restoreWorkspace(targetDirectory)); } catch { showDirectory(targetDirectory); }
+  } else if (!directory && !keepWarmNew) {
+    await window.harness.initial().then(({ directory: initial }) => showDirectory(initial));
+  }
 
   if (keepWarmNew) {
+    setConnection(false, '连接中…');
     updateHistory();
     void connect('new');
   } else {
     setConnection(false, thread?.session ? '继续会话' : '连接 Antigravity');
+    renderConfig([]);
+    characterState('待机');
     updateHistory();
   }
   promptInput.focus();
@@ -3102,7 +4359,7 @@ document.addEventListener('click', (e) => {
   if (!sessionMenuEl.hidden && !e.target.closest('#session-menu') && !e.target.closest('.history-more')) sessionMenuEl.hidden = true;
 });
 byId('conn-pop-reconnect').addEventListener('click', () => { connPopover.hidden = true; void connectOrChoose(); });
-byId('conn-pop-disconnect').addEventListener('click', () => { connPopover.hidden = true; void window.harness.disconnect().catch(notice); });
+byId('conn-pop-disconnect').addEventListener('click', () => { connPopover.hidden = true; void window.harness.disconnect(current?.session || null).catch(notice); });
 byId('conn-pop-login').addEventListener('click', () => { connPopover.hidden = true; void window.harness.cliLogin().catch(notice); });
 byId('conn-pop-eco').addEventListener('click', () => openEcoDialog('kernel'));
 
@@ -3196,6 +4453,15 @@ convMain.addEventListener('drop', async (e) => {
 
 byId('shortcuts-close').addEventListener('click', () => byId('shortcuts-dialog').close());
 
+byId('add-project').addEventListener('click', async () => {
+  try {
+    const picked = await window.harness.choose();
+    if (picked) {
+      registerProject(picked);
+      await newSessionInProject(picked);
+    }
+  } catch (err) { notice(err); }
+});
 byId('sync-sessions').addEventListener('click', () => void syncRemoteSessions());
 byId('history-search').addEventListener('input', updateHistory);
 byId('open-folder').addEventListener('click', () => window.harness.openFolder().catch(notice));
@@ -3204,20 +4470,21 @@ byId('folder').addEventListener('click', async () => {
   try {
     const result = await window.harness.choose();
     if (result && result !== directory) {
-      await openThread(null);
-      showDirectory(result);
-      if (!isSmokeMode && !isLiveMode && ecosystem.cli?.autoConnect !== false) {
-        void connect();
-      }
+      registerProject(result);
+      await newSessionInProject(result);
     }
   } catch (error) { notice(error); }
 });
-byId('new-session').addEventListener('click', () => openThread(null).catch(notice));
-byId('composer').addEventListener('submit', (event) => { event.preventDefault(); void send(); });
-byId('cancel').addEventListener('click', () => window.harness.cancel().catch(notice));
+byId('new-session').addEventListener('click', () => openThread(null, directory).catch(notice));
+byId('composer').addEventListener('submit', (event) => { event.preventDefault(); void send(false); });
+byId('cancel').addEventListener('click', () => {
+  drainAfterCancel = false;
+  window.harness.cancel(current?.session || null).catch(notice);
+});
 
 promptInput.addEventListener('input', () => {
   autoGrowPrompt();
+  persistCurrentWorkstate();
   refresh();
   void updateComposerPopup();
 });
@@ -3249,7 +4516,7 @@ promptInput.addEventListener('keydown', (event) => {
   }
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
-    void send();
+    void send(Boolean(event.ctrlKey || event.metaKey));
   }
 });
 
@@ -3286,6 +4553,49 @@ window.addEventListener('keydown', (event) => {
     openDialogs.at(-1).close();
   }
 }, true);
+
+// Volumetric Glass Cursor Specular & Iridescent Rim Follower (60fps rAF-throttled)
+(() => {
+  const GLASS_SELECTOR = '.composer, .starter-card, .quota-card, .discover-card, .prism-btn, .message.user, .message.agent';
+  let lastLit = null;
+  let rafId = 0;
+  let lastX = -500;
+  let lastY = -500;
+  let lastTarget = null;
+
+  const paint = () => {
+    rafId = 0;
+    if (document.body.classList.contains('still')) return;
+    document.documentElement.style.setProperty('--gx', lastX + 'px');
+    document.documentElement.style.setProperty('--gy', lastY + 'px');
+    document.body.classList.add('cursor-active');
+    const surface = lastTarget?.closest?.(GLASS_SELECTOR) || null;
+    if (lastLit && lastLit !== surface) {
+      lastLit.classList.remove('glass-lit');
+    }
+    if (surface) {
+      const rect = surface.getBoundingClientRect();
+      surface.style.setProperty('--mx', (lastX - rect.left) + 'px');
+      surface.style.setProperty('--my', (lastY - rect.top) + 'px');
+      surface.classList.add('glass-lit');
+      lastLit = surface;
+    } else {
+      lastLit = null;
+    }
+  };
+
+  window.addEventListener('pointermove', (e) => {
+    lastX = e.clientX;
+    lastY = e.clientY;
+    lastTarget = e.target;
+    if (!rafId) rafId = requestAnimationFrame(paint);
+  }, { passive: true });
+
+  document.addEventListener('pointerleave', () => {
+    document.body.classList.remove('cursor-active');
+    if (lastLit) { lastLit.classList.remove('glass-lit'); lastLit = null; }
+  });
+})();
 
 // Global shortcuts
 window.addEventListener('keydown', (event) => {
@@ -3331,6 +4641,8 @@ const ready = Promise.all([
   showDirectory(initial);
   updateHistory();
   if (!isSmokeMode && !isLiveMode) {
+    restorePersistedWorkstate('__new__', { restoreDraft: true });
+    refresh();
     try {
       const cachedQuota = JSON.parse(localStorage.getItem(QUOTA_CACHE_KEY) ?? 'null');
       if (cachedQuota?.synced) {
@@ -3383,7 +4695,26 @@ window.runSmoke = async () => {
   const approve = await waitFor(() => reply?.textContent === '已收到' && document.querySelector('.permission button'));
   const asking = byId('character').getAttribute('src').endsWith('/asking.webp');
   const partial = reply?.textContent === '已收到';
-  approve.click();
+  // Test queueing while busy (send button stays enabled & queues into #queue-bar)
+  promptInput.value = '插队测试消息';
+  refresh();
+  const canQueueWhileBusy = !byId('send').disabled;
+  await send(false);
+  const queuedRendered = !byId('queue-bar').hidden && byId('queue-bar').querySelectorAll('.queue-item').length === 1;
+  messageQueue.length = 0;
+  renderQueueBar();
+  const queueWorks = canQueueWhileBusy && queuedRendered && byId('queue-bar').hidden;
+  // Test TRUE multi-tasking: create a fresh session while Session 1 is still running, then switch back!
+  const runningThread = current;
+  const newBtnUnlockedWhileBusy = !byId('new-session').disabled;
+  await openThread(null);
+  const bgRunningBadge = Boolean(byId('history').querySelector('.history-perm-dot, .history-running-dot'));
+  const secondSessionIdle = !busy && current !== runningThread;
+  await openThread(runningThread);
+  const restoredWhileBusy = busy && reply?.textContent === '已收到' && Boolean(document.querySelector('.permission button'));
+  const multiTaskNewSession = newBtnUnlockedWhileBusy && bgRunningBadge && secondSessionIdle && restoredWhileBusy;
+  const projectHierarchy = Boolean(byId('history').querySelector('.project-group .project-new-btn'));
+  document.querySelector('.permission button').click();
   await pending;
   await waitFor(() => reply?.textContent === '已收到。审批已处理。' && !permissions.size);
   await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -3418,6 +4749,9 @@ window.runSmoke = async () => {
     workbenchOpens,
     workbenchCloses,
     modelPlaceholder,
+    queueWorks,
+    multiTaskNewSession,
+    projectHierarchy,
     portraitSwitch: portrait.getAttribute('src') === portraits[startingStyle],
     portraitHidden,
     portraitFaded,
@@ -3439,6 +4773,32 @@ window.runSmoke = async () => {
   window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
   const popoverClosedByEsc = addCtxMenu.hidden;
   result.escClosesDialogs = ecoClosedByEsc && settingsClosedByEsc && popoverClosedByEsc;
+  showPlan({ entries: [{ content: '分析需求', status: 'completed' }, { content: '置顶展示目标与计划', status: 'in_progress' }] });
+  result.planDockWorks = !byId('plan-dock').hidden && byId('plan-dock-count').textContent === '1 / 2' && byId('plan-dock-title').textContent.includes('置顶展示目标与计划');
+  // Verify plan pause, persistence across restarts, and quota warning highlight
+  byId('plan-dock-pause').click();
+  const planPausedOk = byId('plan-dock').classList.contains('paused') && byId('plan-dock-pause').textContent === '继续';
+  const savedWork = JSON.parse(localStorage.getItem(WORKSTATE_KEY) ?? '{}')[workstateKey()];
+  const persistedOk = Boolean(savedWork?.plan?.paused && savedWork.plan.entries?.length === 2);
+  result.planEditPausePersist = planPausedOk && persistedOk;
+  clearPlanDock(true);
+  notice('⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1m15s.');
+  result.quotaAlertHighlight = !byId('notice').hidden && byId('notice').classList.contains('alert-warn') && byId('notice').textContent.includes('1m15s');
+  notice('');
+  const rootStyle = getComputedStyle(document.documentElement);
+  result.fontsConfigured = rootStyle.getPropertyValue('--font-sans').includes('Noto Sans') && rootStyle.getPropertyValue('--font-mono').includes('Google Sans Code');
+  // Verify slash autocomplete preserves trailing text and lights up active command highlight
+  promptInput.value = '/go 帮我优化布局';
+  promptInput.setSelectionRange(3, 3);
+  await updateComposerPopup();
+  const goalItem = popupItems.find((it) => it.nativeCmd === 'goal');
+  if (goalItem) await applyPopupItem(goalItem);
+  result.slashPreservesText = promptInput.value === '/goal 帮我优化布局' && !byId('active-cmd-bar').hidden && byId('composer').classList.contains('has-active-cmd');
+  // Verify "+ 新建会话" preserves unsent draft in the composer
+  await openThread(null);
+  result.newSessionKeepsDraft = promptInput.value === '/goal 帮我优化布局';
+  promptInput.value = '';
+  refresh();
   return { passed: result.model === 'neon' && Object.entries(result).every(([key, value]) => key === 'model' || value === true), ...result };
 };
 

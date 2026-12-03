@@ -39,17 +39,51 @@ if (!testing) {
 let window;
 let tray;
 let isQuitting = false;
-let client;
-let session;
-let options = [];
-let busy = false;
+const sessionPool = new Map(); // sessionId -> { sessionId, client, directory, options, busy, tier, mcpCount }
+const activeClients = new Set(); // live AcpClient instances
+const permOwners = new Map(); // permissionId -> { client, sessionId }
+const suppressReplaySessions = new Set(); // sessionId -> skip replayed message chunks
+const replayedCounts = new Map(); // sessionId -> count during session/load
+let activeSessionId = null;
 let connecting = false;
 let selectedDirectory;
 let ecosystem;
 let terminal;
 
-function emit(type, data) {
-  if (window && !window.isDestroyed()) window.webContents.send('acp:event', { type, data });
+function emit(type, data, sessionId = activeSessionId) {
+  if (window && !window.isDestroyed()) window.webContents.send('acp:event', { type, data, sessionId });
+}
+
+function getSessionEntry(targetSessionId = null) {
+  const sid = targetSessionId || activeSessionId;
+  if (!sid) throw new Error('请先连接 Antigravity');
+  const entry = sessionPool.get(sid);
+  if (!entry || !entry.client || entry.client.closed) throw new Error('请先连接 Antigravity');
+  return entry;
+}
+
+function isClientBusy(conn) {
+  for (const entry of sessionPool.values()) {
+    if (entry.client === conn && entry.busy) return true;
+  }
+  return false;
+}
+
+function findIdleClient() {
+  for (const conn of activeClients) {
+    if (!conn.closed && !isClientBusy(conn)) return conn;
+  }
+  return null;
+}
+
+function closeAllClients() {
+  for (const conn of [...activeClients]) {
+    try { conn.close(); } catch {}
+  }
+  activeClients.clear();
+  sessionPool.clear();
+  permOwners.clear();
+  activeSessionId = null;
 }
 
 function emitTerminal(payload) {
@@ -122,13 +156,9 @@ function handle(name, callback) {
   });
 }
 
-function active() {
-  if (!client || !session) throw new Error('请先连接 Antigravity');
-  return [client, session];
-}
-
-function reportChoices() {
-  emit('config', options);
+function reportChoices(entry) {
+  if (!entry) return;
+  emit('config', entry.options, entry.sessionId);
 }
 
 // Window Controls (Frameless custom titlebar)
@@ -514,9 +544,10 @@ handle('acp:usageStats', (force = false) => fetchOfficialUsageQuota(Boolean(forc
 
 handle('acp:listSessions', async () => {
   if (smoke) return [];
-  if (client && !client.closed) {
+  const warm = findIdleClient() || [...activeClients].find((c) => !c.closed);
+  if (warm) {
     try {
-      const res = await client.request('session/list', {}, 15000);
+      const res = await warm.request('session/list', {}, 15000);
       return filterAndFormatRemoteSessions(res?.sessions);
     } catch {
       return [];
@@ -571,27 +602,110 @@ async function loadLocalAntigravityTranscript(sessionId) {
 }
 
 let agentMeta = { name: 'Antigravity', version: '', supportsImage: true, canList: false, canAppendPrompt: false };
-let suppressReplay = false;
+
+function attachClientEvents(connection) {
+  connection.on('update', (params) => {
+    const sid = params?.sessionId;
+    if (!sid) return;
+    const entry = sessionPool.get(sid);
+    const uType = params.update?.sessionUpdate;
+    if (uType === 'user_message_chunk' || uType === 'agent_message_chunk') {
+      replayedCounts.set(sid, (replayedCounts.get(sid) || 0) + 1);
+      if (suppressReplaySessions.has(sid)) return;
+    }
+    if (uType === 'config_option_update' && entry) {
+      entry.options = params.update.configOptions ?? [];
+      reportChoices(entry);
+    }
+    emit('update', params.update, sid);
+  });
+  connection.on('permission', (data) => {
+    let sid = data?.sessionId || null;
+    if (!sid) {
+      for (const entry of sessionPool.values()) {
+        if (entry.client === connection && entry.busy) { sid = entry.sessionId; break; }
+      }
+    }
+    if (!sid) {
+      for (const entry of sessionPool.values()) {
+        if (entry.client === connection) { sid = entry.sessionId; break; }
+      }
+    }
+    permOwners.set(data.id, { client: connection, sessionId: sid || activeSessionId });
+    emit('permission', data, sid || activeSessionId);
+  });
+  connection.on('permissionClosed', (id) => {
+    const owner = permOwners.get(id);
+    permOwners.delete(id);
+    emit('permissionClosed', id, owner?.sessionId || activeSessionId);
+  });
+  connection.on('closed', (reason) => {
+    activeClients.delete(connection);
+    const affected = [];
+    for (const [sid, entry] of [...sessionPool.entries()]) {
+      if (entry.client === connection) {
+        entry.busy = false;
+        sessionPool.delete(sid);
+        affected.push(sid);
+      }
+    }
+    for (const [pid, owner] of [...permOwners.entries()]) {
+      if (owner.client === connection) permOwners.delete(pid);
+    }
+    for (const sid of affected) {
+      if (activeSessionId === sid) activeSessionId = null;
+      emit('closed', reason, sid);
+    }
+  });
+}
 
 handle('acp:connect', async (previousSession, previousDirectory, mode = 'auto', skipReplay = false) => {
-  if (busy || connecting) throw new Error('请先结束当前操作');
-  if (previousSession && typeof previousDirectory === 'string' && path.isAbsolute(previousDirectory)) {
+  if (connecting) throw new Error('正在建立连接，请稍候');
+
+  // Instant reattach if this session is already live in our multi-session pool (even while running!)
+  if (previousSession && sessionPool.has(previousSession)) {
+    const existing = sessionPool.get(previousSession);
+    if (existing?.client && !existing.client.closed) {
+      activeSessionId = existing.sessionId;
+      selectedDirectory = existing.directory;
+      return {
+        session: existing.sessionId,
+        directory: existing.directory,
+        options: existing.options,
+        busy: existing.busy,
+        reattached: true,
+        remoteSessions: null,
+        agent: agentMeta.name,
+        agentVersion: agentMeta.version,
+        tier: existing.tier || '',
+        supportsImage: agentMeta.supportsImage,
+        mcpCount: existing.mcpCount || 0
+      };
+    }
+    sessionPool.delete(previousSession);
+  }
+
+  let targetDir = selectedDirectory;
+  if (typeof previousDirectory === 'string' && path.isAbsolute(previousDirectory)) {
     if (await fs.stat(previousDirectory).then((item) => item.isDirectory(), () => false)) {
-      selectedDirectory = previousDirectory;
+      targetDir = previousDirectory;
     }
   }
-  if (!selectedDirectory) selectedDirectory = app.getPath('home');
+  if (!targetDir) targetDir = app.getPath('home');
+  selectedDirectory = targetDir;
+
   connecting = true;
   let connection = null;
   let reused = false;
-  let replayedChunks = 0;
   try {
     const eco = await ecosystem.get();
     const mcpServers = smoke ? [] : await ecosystem.getAcpMcpServers();
 
-    // Reuse the warm ACP process when switching sessions (instant instead of 6s cold respawn!)
-    if (!smoke && client && !client.closed && (mode === 'load' || mode === 'new')) {
-      connection = client;
+    // Reuse an idle warm ACP process when available; if all existing clients are busy running background tasks,
+    // spawn a fresh independent ACP process so projects/sessions never block each other!
+    const idle = !smoke && (mode === 'load' || mode === 'new') ? findIdleClient() : null;
+    if (idle) {
+      connection = idle;
       reused = true;
     } else {
       const executable = smoke ? process.execPath : await findAgy(eco.cli.customPath);
@@ -603,35 +717,12 @@ handle('acp:connect', async (previousSession, previousDirectory, mode = 'auto', 
       if (smoke) process.env.ELECTRON_RUN_AS_NODE = '1';
       const { env: proxyEnv } = smoke ? { env: {} } : await resolveProxyEnv(eco.cli.proxy);
       try {
-        client?.close();
-        connection = new AcpClient(executable, args, selectedDirectory, proxyEnv);
-        client = connection;
+        connection = new AcpClient(executable, args, targetDir, proxyEnv);
+        activeClients.add(connection);
+        attachClientEvents(connection);
       } finally {
         if (smoke) delete process.env.ELECTRON_RUN_AS_NODE;
       }
-      connection.on('update', (params) => {
-        if (!session || params?.sessionId !== session) return;
-        const uType = params.update?.sessionUpdate;
-        if (uType === 'user_message_chunk' || uType === 'agent_message_chunk') {
-          replayedChunks++;
-          if (suppressReplay) return;
-        }
-        if (uType === 'config_option_update') {
-          options = params.update.configOptions ?? [];
-          reportChoices();
-        }
-        emit('update', params.update);
-      });
-      connection.on('permission', (data) => emit('permission', data));
-      connection.on('permissionClosed', (id) => emit('permissionClosed', id));
-      connection.on('closed', (reason) => {
-        if (client !== connection) return;
-        client = null;
-        session = null;
-        options = [];
-        busy = false;
-        emit('closed', reason);
-      });
       const info = await connection.initialize();
       if (info.protocolVersion !== 1) throw new Error(`当前客户端无法使用 ACP v${info.protocolVersion}`);
       const rawName = info.agentInfo?.title ?? info.agentInfo?.name ?? 'Antigravity';
@@ -644,20 +735,20 @@ handle('acp:connect', async (previousSession, previousDirectory, mode = 'auto', 
       };
     }
 
-    const setup = { cwd: selectedDirectory, mcpServers };
+    const setup = { cwd: targetDir, mcpServers };
     if (!smoke && eco.cli.systemPrompt?.trim() && agentMeta.canAppendPrompt) {
       setup._meta = { antigravity: { systemPrompt: { append: eco.cli.systemPrompt.trim() } } };
     }
     let result;
     if (previousSession && mode === 'load') {
-      session = previousSession;
-      suppressReplay = Boolean(skipReplay);
+      replayedCounts.set(previousSession, 0);
+      if (skipReplay) suppressReplaySessions.add(previousSession);
       try {
         result = await connection.request('session/load', { ...setup, sessionId: previousSession }, 45000);
       } finally {
-        suppressReplay = false;
+        suppressReplaySessions.delete(previousSession);
       }
-      if (!skipReplay && replayedChunks === 0) {
+      if (!skipReplay && (replayedCounts.get(previousSession) || 0) === 0) {
         const localHistory = await loadLocalAntigravityTranscript(previousSession);
         for (const msg of localHistory) {
           const updateType = msg.role === 'user'
@@ -668,7 +759,7 @@ handle('acp:connect', async (previousSession, previousDirectory, mode = 'auto', 
           emit('update', {
             sessionUpdate: updateType,
             content: { type: 'text', text: msg.text }
-          });
+          }, previousSession);
         }
       }
     } else if (previousSession) {
@@ -676,16 +767,40 @@ handle('acp:connect', async (previousSession, previousDirectory, mode = 'auto', 
     } else {
       result = await connection.request('session/new', setup, 30000);
     }
-    session = result.sessionId ?? previousSession;
-    if (!session) throw new Error('Antigravity 没有返回会话');
-    options = result.configOptions ?? [];
-    if (!options.some((item) => item.category === 'model') && result.models?.availableModels) {
-      options = [...options, {
+    const sid = result.sessionId ?? previousSession;
+    if (!sid) throw new Error('Antigravity 没有返回会话');
+    let sessionOptions = result.configOptions ?? [];
+    if (!sessionOptions.some((item) => item.category === 'model') && result.models?.availableModels) {
+      sessionOptions = [...sessionOptions, {
         id: 'legacy-model', name: '模型', category: 'model', type: 'select',
         currentValue: result.models.currentModelId,
         options: result.models.availableModels.map((model) => ({ name: model.name, value: model.modelId }))
       }];
     }
+    const tier = result._meta?.antigravity?.tier?.name ?? '';
+    sessionPool.set(sid, {
+      sessionId: sid,
+      client: connection,
+      directory: targetDir,
+      options: sessionOptions,
+      busy: false,
+      tier,
+      mcpCount: mcpServers.length
+    });
+    activeSessionId = sid;
+
+    // Clean up excess idle clients (keep pool lean: at most 1 idle client beyond active/busy ones)
+    for (const c of [...activeClients]) {
+      if (c === connection || isClientBusy(c)) continue;
+      let ownsActive = false;
+      for (const e of sessionPool.values()) {
+        if (e.client === c && e.sessionId === activeSessionId) ownsActive = true;
+      }
+      if (!ownsActive && activeClients.size > 3) {
+        try { c.close(); } catch {}
+      }
+    }
+
     let remoteSessions = null;
     if (!smoke && !reused && agentMeta.canList) {
       try {
@@ -694,18 +809,22 @@ handle('acp:connect', async (previousSession, previousDirectory, mode = 'auto', 
       } catch {}
     }
     return {
-      session,
-      directory: selectedDirectory,
-      options,
+      session: sid,
+      directory: targetDir,
+      options: sessionOptions,
+      busy: false,
       remoteSessions,
       agent: agentMeta.name,
       agentVersion: agentMeta.version,
-      tier: result._meta?.antigravity?.tier?.name ?? '',
+      tier,
       supportsImage: agentMeta.supportsImage,
       mcpCount: mcpServers.length
     };
   } catch (error) {
-    if (!reused) connection?.close();
+    if (!reused && connection) {
+      activeClients.delete(connection);
+      try { connection.close(); } catch {}
+    }
     if (error.code === -32000 || /auth|login|sign.in|credential/i.test(error.message)) {
       throw new Error(`${error.message}\n请点击顶栏「登录 Antigravity」或在终端运行 agy acp --login 登录自己的账号。`);
     }
@@ -715,54 +834,73 @@ handle('acp:connect', async (previousSession, previousDirectory, mode = 'auto', 
   }
 });
 
-handle('acp:disconnect', () => {
-  if (busy || connecting) throw new Error('请先结束当前操作');
-  client?.close();
+handle('acp:disconnect', (targetSessionId = null) => {
+  const sid = targetSessionId || activeSessionId;
+  if (!sid) return;
+  const entry = sessionPool.get(sid);
+  if (!entry) return;
+  if (entry.busy) throw new Error('当前会话仍在运行，请先停止该会话');
+  const conn = entry.client;
+  sessionPool.delete(sid);
+  if (activeSessionId === sid) activeSessionId = null;
+  let stillUsed = false;
+  for (const e of sessionPool.values()) {
+    if (e.client === conn) { stillUsed = true; break; }
+  }
+  if (!stillUsed && conn && !conn.closed) {
+    try { conn.close(); } catch {}
+  } else {
+    emit('closed', 'ACP 已关闭', sid);
+  }
 });
 
-handle('acp:config', async (id, value) => {
-  const [connection, sessionId] = active();
-  const config = options.find((item) => item.id === id);
-  if (busy || !config || !choices(config).some((item) => item.value === value)) {
+handle('acp:config', async (id, value, targetSessionId = null) => {
+  const entry = getSessionEntry(targetSessionId);
+  const config = entry.options.find((item) => item.id === id);
+  if (entry.busy || !config || !choices(config).some((item) => item.value === value)) {
     throw new Error('当前无法修改该选项');
   }
   if (id === 'legacy-model') {
-    await connection.request('session/set_model', { sessionId, modelId: value });
+    await entry.client.request('session/set_model', { sessionId: entry.sessionId, modelId: value });
     config.currentValue = value;
   } else {
-    const result = await connection.request('session/set_config_option', { sessionId, configId: id, value });
-    options = result.configOptions ?? options;
+    const result = await entry.client.request('session/set_config_option', { sessionId: entry.sessionId, configId: id, value });
+    entry.options = result.configOptions ?? entry.options;
   }
-  reportChoices();
+  reportChoices(entry);
 });
 
-async function migrateUnwritableSession(connection, oldSessionId) {
+async function migrateUnwritableSession(entry) {
+  const oldSessionId = entry.sessionId;
+  const connection = entry.client;
   const eco = await ecosystem.get();
   const mcpServers = smoke ? [] : await ecosystem.getAcpMcpServers();
-  const cwd = selectedDirectory || app.getPath('home');
+  const cwd = entry.directory || selectedDirectory || app.getPath('home');
   const setup = { cwd, mcpServers };
   if (!smoke && eco.cli.systemPrompt?.trim() && agentMeta.canAppendPrompt) {
     setup._meta = { antigravity: { systemPrompt: { append: eco.cli.systemPrompt.trim() } } };
   }
-  const prevValues = new Map(options.map((o) => [o.id, o.currentValue]));
+  const prevValues = new Map(entry.options.map((o) => [o.id, o.currentValue]));
   const created = await connection.request('session/new', setup, 30000);
   if (!created?.sessionId) throw new Error('无法为该历史会话创建可写 ACP 上下文');
-  session = created.sessionId;
-  options = created.configOptions ?? options;
-  // Re-apply user's previously chosen model / thinking level / mode on the new session
+  const newSessionId = created.sessionId;
+  sessionPool.delete(oldSessionId);
+  entry.sessionId = newSessionId;
+  entry.options = created.configOptions ?? entry.options;
+  sessionPool.set(newSessionId, entry);
+  if (activeSessionId === oldSessionId) activeSessionId = newSessionId;
   for (const [cfgId, val] of prevValues) {
-    const opt = options.find((o) => o.id === cfgId);
+    const opt = entry.options.find((o) => o.id === cfgId);
     if (opt && opt.currentValue !== val && choices(opt).some((c) => c.value === val)) {
       try {
-        const res = await connection.request('session/set_config_option', { sessionId: session, configId: cfgId, value: val });
-        options = res.configOptions ?? options;
+        const res = await connection.request('session/set_config_option', { sessionId: newSessionId, configId: cfgId, value: val });
+        entry.options = res.configOptions ?? entry.options;
       } catch {}
     }
   }
-  reportChoices();
-  emit('sessionMigrated', { oldSessionId, newSessionId: session });
+  reportChoices(entry);
+  emit('sessionMigrated', { oldSessionId, newSessionId }, oldSessionId);
 
-  // Build concise context excerpt from the IDE transcript so the AI seamlessly continues the conversation
   const history = await loadLocalAntigravityTranscript(oldSessionId);
   if (!history.length) return '';
   const recent = history.slice(-8).map((m) =>
@@ -771,13 +909,13 @@ async function migrateUnwritableSession(connection, oldSessionId) {
   return `[系统提示：用户正在续接此前 Antigravity 桌面端会话 ${oldSessionId}，以下是最近对话记录供参考]\n\n${recent}\n\n[以下是用户的新消息]`;
 }
 
-handle('acp:send', async (text, images = []) => {
-  const [connection, sessionId] = active();
+handle('acp:send', async (text, images = [], targetSessionId = null) => {
+  const entry = getSessionEntry(targetSessionId);
   const hasText = typeof text === 'string' && text.trim().length > 0;
   const validImages = Array.isArray(images)
     ? images.filter((img) => img && typeof img.data === 'string' && typeof img.mimeType === 'string').slice(0, 6)
     : [];
-  if (busy || (!hasText && !validImages.length) || (hasText && text.length > 200000)) {
+  if (entry.busy || (!hasText && !validImages.length) || (hasText && text.length > 200000)) {
     throw new Error('无法发送这条消息');
   }
   const buildBlocks = (msgText) => {
@@ -787,50 +925,57 @@ handle('acp:send', async (text, images = []) => {
     return out;
   };
 
-  busy = true;
+  entry.busy = true;
   try {
     try {
-      return await connection.request('session/prompt', { sessionId, prompt: buildBlocks(hasText ? text : '') }, 0);
+      return await entry.client.request('session/prompt', { sessionId: entry.sessionId, prompt: buildBlocks(hasText ? text : '') }, 0);
     } catch (error) {
-      // Antigravity IDE trajectories cannot be directly appended via CLI ACP ("trajectory not found").
-      // Seamlessly fork into a live ACP session with recent local transcript context and retry!
       if (!smoke && /trajectory not found|not_found/i.test(error?.message || '')) {
-        const contextPrefix = await migrateUnwritableSession(connection, sessionId);
+        const contextPrefix = await migrateUnwritableSession(entry);
         const mergedText = contextPrefix
           ? `${contextPrefix}\n\n${hasText ? text : '请查看附件图片。'}`
           : (hasText ? text : '');
-        return await connection.request('session/prompt', { sessionId: session, prompt: buildBlocks(mergedText) }, 0);
+        return await entry.client.request('session/prompt', { sessionId: entry.sessionId, prompt: buildBlocks(mergedText) }, 0);
       }
       throw error;
     }
   } finally {
-    busy = false;
-    emit('turnFinished');
+    entry.busy = false;
+    emit('turnFinished', null, entry.sessionId);
   }
 });
 
-handle('acp:cancel', () => {
-  const [connection, sessionId] = active();
-  connection.cancel(sessionId);
+handle('acp:cancel', (targetSessionId = null) => {
+  const entry = getSessionEntry(targetSessionId);
+  entry.client.cancel(entry.sessionId);
 });
 
-handle('acp:permission', (id, choice) => active()[0].decide(id, choice));
+handle('acp:permission', (id, choice, targetSessionId = null) => {
+  const owner = permOwners.get(id);
+  if (owner?.client && !owner.client.closed) {
+    owner.client.decide(id, choice);
+    return;
+  }
+  getSessionEntry(targetSessionId).client.decide(id, choice);
+});
 
 async function runSmoke() {
   const result = await window.webContents.executeJavaScript(liveTest ? 'window.runLiveTest()' : 'window.runSmoke()');
   await fs.writeFile(path.join(app.getPath('userData'), 'smoke.json'), JSON.stringify(result, null, 2));
   const screenshot = await window.webContents.capturePage();
   await fs.writeFile(path.join(app.getPath('userData'), 'smoke.png'), screenshot.toPNG());
-  client?.close();
+  closeAllClients();
   app.exit(result.passed ? 0 : 1);
 }
 
 function cancelRunningTasks() {
-  try {
-    if (client && session && busy) {
-      client.cancel(session);
-    }
-  } catch {}
+  for (const entry of sessionPool.values()) {
+    try {
+      if (entry.client && !entry.client.closed && entry.busy) {
+        entry.client.cancel(entry.sessionId);
+      }
+    } catch {}
+  }
   try { terminal?.kill(); } catch {}
 }
 
@@ -842,7 +987,7 @@ function quitCompletely() {
   tray = null;
   // Brief delay lets session/cancel flush to ACP stdin before terminating process
   setTimeout(() => {
-    try { client?.close(); } catch {}
+    closeAllClients();
     app.quit();
   }, 150);
 }
@@ -854,7 +999,7 @@ function restartApp() {
   try { tray?.destroy(); } catch {}
   tray = null;
   setTimeout(() => {
-    try { client?.close(); } catch {}
+    closeAllClients();
     app.relaunch();
     app.exit(0);
   }, 150);
@@ -970,7 +1115,7 @@ if (testing || hasSingleInstanceLock) {
 app.on('before-quit', () => {
   isQuitting = true;
   cancelRunningTasks();
-  try { client?.close(); } catch {}
+  closeAllClients();
   try { tray?.destroy(); } catch {}
   tray = null;
 });
