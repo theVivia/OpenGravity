@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, net, session: electronSession, shell } = require('electron');
+const { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, net, screen, session: electronSession, shell } = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
@@ -18,6 +18,9 @@ const appIcon = path.join(__dirname, 'assets', process.platform === 'win32' ? 'i
 const smoke = process.argv.includes('--smoke-test');
 const liveTest = process.argv.includes('--live-test');
 const testing = smoke || liveTest;
+if (process.platform === 'win32' && !testing) {
+  app.setAppUserModelId('com.thevivia.opengravity');
+}
 if (testing) app.setPath('userData', path.join(app.getPath('temp'), liveTest ? 'hachimi-live' : 'hachimi-smoke'));
 
 let hasSingleInstanceLock = true;
@@ -38,6 +41,8 @@ if (!testing) {
 
 let window;
 let tray;
+let appIconImage = null;
+let lastNormalBounds = null;
 let isQuitting = false;
 const sessionPool = new Map(); // sessionId -> { sessionId, client, directory, options, busy, tier, mcpCount }
 const activeClients = new Set(); // live AcpClient instances
@@ -161,13 +166,65 @@ function reportChoices(entry) {
   emit('config', entry.options, entry.sessionId);
 }
 
+function getSafeNormalBounds(saved = null) {
+  const workArea = screen.getPrimaryDisplay()?.workArea || { x: 0, y: 0, width: 1440, height: 900 };
+  const defaultW = Math.min(1320, Math.max(920, workArea.width - 100));
+  const defaultH = Math.min(840, Math.max(620, workArea.height - 80));
+  const maxNormalW = Math.max(920, workArea.width - 32);
+  const maxNormalH = Math.max(620, workArea.height - 32);
+
+  const validSavedW = Number.isInteger(saved?.width) && saved.width >= 860 && saved.width <= maxNormalW;
+  const validSavedH = Number.isInteger(saved?.height) && saved.height >= 580 && saved.height <= maxNormalH;
+  const width = validSavedW ? saved.width : defaultW;
+  const height = validSavedH ? saved.height : defaultH;
+
+  let x = Math.round(workArea.x + Math.max(0, (workArea.width - width) / 2));
+  let y = Math.round(workArea.y + Math.max(0, (workArea.height - height) / 2));
+  if (Number.isInteger(saved?.x) && Number.isInteger(saved?.y)) {
+    const visible = screen.getAllDisplays().some((d) => {
+      const wa = d.workArea;
+      return saved.x + width > wa.x + 80 && saved.x < wa.x + wa.width - 80
+        && saved.y + height > wa.y + 60 && saved.y < wa.y + wa.height - 60;
+    });
+    if (visible) { x = saved.x; y = saved.y; }
+  }
+  return { x, y, width, height };
+}
+
+function isNearWorkArea(bounds) {
+  if (!bounds) return false;
+  const wa = (screen.getDisplayMatching(bounds) || screen.getPrimaryDisplay())?.workArea;
+  if (!wa) return false;
+  return bounds.width >= wa.width - 20 && bounds.height >= wa.height - 20;
+}
+
 // Window Controls (Frameless custom titlebar)
 handle('win:minimize', () => { window?.minimize(); });
 handle('win:maximize', () => {
-  if (!window) return false;
-  if (window.isMaximized()) window.unmaximize();
-  else window.maximize();
-  return window.isMaximized();
+  if (!window || window.isDestroyed()) return false;
+  if (window.isFullScreen()) {
+    window.setFullScreen(false);
+  }
+  if (window.isMaximized()) {
+    window.unmaximize();
+    const after = window.getBounds();
+    const wa = (screen.getDisplayMatching(after) || screen.getPrimaryDisplay())?.workArea;
+    if (wa && (after.width >= wa.width - 20 || after.height >= wa.height - 20)) {
+      const target = (lastNormalBounds && !isNearWorkArea(lastNormalBounds))
+        ? lastNormalBounds
+        : getSafeNormalBounds();
+      window.setBounds(target);
+    }
+  } else {
+    const cur = window.getBounds();
+    if (!isNearWorkArea(cur) && cur.width >= 860 && cur.height >= 580) {
+      lastNormalBounds = { ...cur };
+    }
+    window.maximize();
+  }
+  const maximized = window.isMaximized();
+  window.webContents.send('win:state', { maximized });
+  return maximized;
 });
 handle('win:close', () => { window?.close(); });
 handle('win:isMaximized', () => Boolean(window?.isMaximized()));
@@ -195,17 +252,15 @@ handle('app:initial', async () => {
 });
 
 handle('app:choose', async () => {
-  if (busy || connecting) throw new Error('请先结束当前操作');
   const result = await dialog.showOpenDialog(window, { properties: ['openDirectory'] });
   if (result.canceled) return null;
-  if (selectedDirectory !== result.filePaths[0]) client?.close();
   selectedDirectory = result.filePaths[0];
   return selectedDirectory;
 });
 
 handle('app:restoreWorkspace', async (directory) => {
   if (
-    busy || connecting || typeof directory !== 'string' || !path.isAbsolute(directory) ||
+    typeof directory !== 'string' || !path.isAbsolute(directory) ||
     !await fs.stat(directory).then((entry) => entry.isDirectory(), () => false)
   ) {
     throw new Error('原会话的工作区不可用。');
@@ -214,9 +269,108 @@ handle('app:restoreWorkspace', async (directory) => {
   return selectedDirectory;
 });
 
-handle('app:openFolder', async () => {
-  if (!selectedDirectory) throw new Error('请先选择项目目录');
-  await shell.openPath(selectedDirectory);
+const EXTERNAL_OPEN_EXTS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico', '.svg', '.tif', '.tiff', '.psd',
+  '.mp4', '.mov', '.mkv', '.avi', '.webm', '.mp3', '.wav', '.flac', '.ogg',
+  '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
+  '.zip', '.7z', '.rar', '.tar', '.gz', '.exe', '.msi', '.lnk',
+  '.cmo3', '.moc3', '.can3', '.blend', '.fbx', '.obj', '.glb', '.gltf', '.unitypackage', '.uasset', '.jar'
+]);
+
+async function resolveSafeLocalPath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) throw new Error('无效的本地路径');
+  let target = rawPath.trim();
+  if (/^file:\/\//i.test(target)) {
+    target = fileURLToPath(target.split('#')[0]);
+  } else if (!path.isAbsolute(target)) {
+    if (!selectedDirectory) throw new Error('请先选择项目目录');
+    target = path.resolve(selectedDirectory, target);
+  }
+  const st = await fs.stat(target).catch(() => null);
+  if (!st) throw new Error(`路径不存在：${target}`);
+  return { fsPath: target, isDir: st.isDirectory() };
+}
+
+handle('app:openFolder', async (targetDir = null) => {
+  const dir = (typeof targetDir === 'string' && targetDir.trim()) ? targetDir.trim() : selectedDirectory;
+  if (!dir) throw new Error('请先选择项目目录');
+  const errMsg = await shell.openPath(dir);
+  if (errMsg) throw new Error(errMsg);
+  return true;
+});
+
+handle('shell:openPath', async (rawPath) => {
+  const { fsPath } = await resolveSafeLocalPath(rawPath);
+  const errMsg = await shell.openPath(fsPath);
+  if (errMsg) throw new Error(errMsg);
+  return fsPath;
+});
+
+handle('shell:revealPath', async (rawPath) => {
+  const { fsPath } = await resolveSafeLocalPath(rawPath);
+  shell.showItemInFolder(fsPath);
+  return fsPath;
+});
+
+handle('shell:openInTerminal', async (targetDir = null) => {
+  const raw = (typeof targetDir === 'string' && targetDir.trim()) ? targetDir.trim() : selectedDirectory;
+  if (!raw) throw new Error('请先选择项目目录');
+  const { fsPath, isDir } = await resolveSafeLocalPath(raw);
+  const cwd = isDir ? fsPath : path.dirname(fsPath);
+  if (process.platform === 'win32') {
+    const escaped = cwd.replace(/'/g, "''");
+    launchWindowsPowerShell(`Set-Location -LiteralPath '${escaped}'`, process.env);
+  } else {
+    await shell.openPath(cwd);
+  }
+  return cwd;
+});
+
+handle('shell:openInEditor', async (rawPath = null) => {
+  const raw = (typeof rawPath === 'string' && rawPath.trim()) ? rawPath.trim() : selectedDirectory;
+  if (!raw) throw new Error('请先选择项目目录或文件');
+  const { fsPath } = await resolveSafeLocalPath(raw);
+  const candidates = process.platform === 'win32'
+    ? ['code.cmd', 'cursor.cmd', 'antigravity.cmd', 'code', 'cursor', 'antigravity']
+    : ['code', 'cursor', 'antigravity'];
+  for (const bin of candidates) {
+    try {
+      const child = spawn(bin, [fsPath], { detached: true, stdio: 'ignore', shell: process.platform === 'win32', windowsHide: true });
+      const ok = await new Promise((resolve) => {
+        let settled = false;
+        child.once('error', () => { if (!settled) { settled = true; resolve(false); } });
+        child.once('spawn', () => { if (!settled) { settled = true; child.unref(); resolve(true); } });
+      });
+      if (ok) return { launched: bin, path: fsPath };
+    } catch {}
+  }
+  const errMsg = await shell.openPath(fsPath);
+  if (errMsg) throw new Error(errMsg);
+  return { launched: 'default', path: fsPath };
+});
+
+handle('app:showEditMenu', ({ hasSelection = false, isEditable = false } = {}) => {
+  if (!window || window.isDestroyed()) return false;
+  const template = [];
+  if (isEditable) {
+    template.push(
+      { label: '撤销', role: 'undo' },
+      { label: '重做', role: 'redo' },
+      { type: 'separator' },
+      { label: '剪切', role: 'cut', enabled: Boolean(hasSelection) },
+      { label: '复制', role: 'copy', enabled: Boolean(hasSelection) },
+      { label: '粘贴', role: 'paste' },
+      { type: 'separator' },
+      { label: '全选', role: 'selectAll' }
+    );
+  } else {
+    template.push(
+      { label: '复制', role: 'copy', enabled: Boolean(hasSelection) },
+      { label: '全选', role: 'selectAll' }
+    );
+  }
+  const menu = Menu.buildFromTemplate(template);
+  menu.popup({ window });
   return true;
 });
 
@@ -228,29 +382,60 @@ handle('app:openExternal', async (rawUrl) => {
   return true;
 });
 
-handle('app:openLocalFile', async (fileUrl) => {
-  if (typeof fileUrl !== 'string' || !fileUrl.startsWith('file://')) return { openedInWorkbench: false };
+handle('app:openLocalFile', async (fileUrl, mode = 'auto') => {
+  if (typeof fileUrl !== 'string' || !fileUrl.trim()) return { openedInWorkbench: false };
   let fsPath;
+  const rawTrim = fileUrl.trim();
+  const lineMatch = rawTrim.match(/#L(\d+)/i);
+  const line = lineMatch ? Number(lineMatch[1]) : null;
   try {
-    const clean = fileUrl.split('#')[0];
-    fsPath = fileURLToPath(clean);
+    const clean = rawTrim.split('#')[0];
+    if (/^file:\/\//i.test(clean)) {
+      fsPath = fileURLToPath(clean);
+    } else if (path.isAbsolute(clean)) {
+      fsPath = clean;
+    } else if (selectedDirectory) {
+      fsPath = path.resolve(selectedDirectory, clean);
+    } else {
+      return { openedInWorkbench: false };
+    }
   } catch {
     return { openedInWorkbench: false };
   }
-  const lineMatch = fileUrl.match(/#L(\d+)/i);
-  const line = lineMatch ? Number(lineMatch[1]) : null;
+
+  const st = await fs.stat(fsPath).catch(() => null);
+  if (!st) throw new Error(`找不到本地文件：${fsPath}`);
+
+  if (mode === 'reveal') {
+    shell.showItemInFolder(fsPath);
+    return { openedInWorkbench: false, fsPath, revealed: true };
+  }
+  if (mode === 'external' || st.isDirectory()) {
+    const errMsg = await shell.openPath(fsPath);
+    if (errMsg) throw new Error(errMsg);
+    return { openedInWorkbench: false, fsPath, openedExternally: true };
+  }
+
+  const ext = path.extname(fsPath).toLowerCase();
+  if (mode === 'auto' && EXTERNAL_OPEN_EXTS.has(ext)) {
+    const errMsg = await shell.openPath(fsPath);
+    if (errMsg) throw new Error(errMsg);
+    return { openedInWorkbench: false, fsPath, openedExternally: true };
+  }
+
   if (selectedDirectory) {
     try {
       const root = await fs.realpath(selectedDirectory);
       const target = await fs.realpath(fsPath);
       const rel = path.relative(root, target);
       if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
-        return { openedInWorkbench: true, relative: rel.split(path.sep).join('/'), line };
+        return { openedInWorkbench: true, relative: rel.split(path.sep).join('/'), fsPath: target, line };
       }
     } catch {}
   }
-  await shell.showItemInFolder(fsPath);
-  return { openedInWorkbench: false };
+  const errMsg = await shell.openPath(fsPath);
+  if (errMsg) shell.showItemInFolder(fsPath);
+  return { openedInWorkbench: false, fsPath, openedExternally: true };
 });
 
 handle('cli:status', async () => {
@@ -1007,11 +1192,12 @@ function restartApp() {
 
 function createTray() {
   if (testing || tray) return;
-  const img = nativeImage.createFromPath(appIcon);
+  const img = appIconImage || nativeImage.createFromPath(appIcon);
   tray = new Tray(img.isEmpty() ? appIcon : img);
   tray.setToolTip('Hachimi');
   const showWindow = () => {
     if (!window || window.isDestroyed()) return;
+    if (appIconImage && !appIconImage.isEmpty()) window.setIcon(appIconImage);
     if (window.isMinimized()) window.restore();
     window.show();
     window.focus();
@@ -1028,47 +1214,64 @@ function createTray() {
 }
 
 async function loadWindowState() {
-  if (testing) return { width: 1440, height: 920, maximized: false };
+  if (testing) return { x: undefined, y: undefined, width: 1440, height: 920, maximized: false };
   const file = path.join(app.getPath('userData'), 'window-state.json');
   try {
     const data = JSON.parse(await fs.readFile(file, 'utf8'));
-    return {
-      width: Number.isInteger(data.width) && data.width >= 860 && data.width <= 3840 ? data.width : 1440,
-      height: Number.isInteger(data.height) && data.height >= 580 && data.height <= 2160 ? data.height : 920,
-      maximized: Boolean(data.maximized)
-    };
+    const safe = getSafeNormalBounds(data);
+    return { ...safe, maximized: Boolean(data.maximized) };
   } catch {
-    return { width: 1440, height: 920, maximized: false };
+    return { ...getSafeNormalBounds(), maximized: false };
   }
 }
 
 async function saveWindowState() {
-  if (testing || !window || window.isDestroyed()) return;
+  if (testing || !window || window.isDestroyed() || window.isMinimized()) return;
   const file = path.join(app.getPath('userData'), 'window-state.json');
   const maximized = window.isMaximized();
-  const bounds = maximized ? window.getNormalBounds() : window.getBounds();
+  if (!maximized) {
+    const cur = window.getBounds();
+    if (!isNearWorkArea(cur) && cur.width >= 860 && cur.height >= 580) {
+      lastNormalBounds = { ...cur };
+    }
+  }
+  const safe = getSafeNormalBounds(lastNormalBounds || (maximized ? window.getNormalBounds() : window.getBounds()));
   try {
-    await fs.writeFile(file, JSON.stringify({ width: bounds.width, height: bounds.height, maximized }) + '\n', 'utf8');
+    await fs.writeFile(file, JSON.stringify({
+      x: safe.x,
+      y: safe.y,
+      width: safe.width,
+      height: safe.height,
+      maximized
+    }) + '\n', 'utf8');
   } catch {}
 }
 
 if (testing || hasSingleInstanceLock) {
   app.whenReady().then(async () => {
     app.setName('Hachimi');
+    appIconImage = nativeImage.createFromPath(appIcon);
     ecosystem = new EcosystemStore(app.getPath('userData'));
     await ecosystem.load();
     terminal = new WorkspaceTerminal(emitTerminal);
     const winState = await loadWindowState();
+    lastNormalBounds = { x: winState.x, y: winState.y, width: winState.width, height: winState.height };
 
     window = new BrowserWindow({
+      x: winState.x,
+      y: winState.y,
       width: winState.width,
       height: winState.height,
       minWidth: 860,
       minHeight: 580,
+      resizable: true,
+      minimizable: true,
+      maximizable: true,
+      thickFrame: true,
       title: 'Hachimi',
-      icon: appIcon,
+      icon: appIconImage.isEmpty() ? appIcon : appIconImage,
       frame: false,
-      show: !testing,
+      show: false,
       backgroundColor: '#090910',
       autoHideMenuBar: true,
       webPreferences: {
@@ -1078,14 +1281,27 @@ if (testing || hasSingleInstanceLock) {
         backgroundThrottling: !testing
       }
     });
-    if (!testing && winState.maximized) window.maximize();
+    if (!appIconImage.isEmpty()) window.setIcon(appIconImage);
+    window.once('ready-to-show', () => {
+      if (testing || !window || window.isDestroyed()) return;
+      if (!appIconImage.isEmpty()) window.setIcon(appIconImage);
+      if (winState.maximized) window.maximize();
+      window.show();
+    });
     createTray();
     let saveTimer = null;
     const scheduleSaveBounds = () => {
       clearTimeout(saveTimer);
-      saveTimer = setTimeout(() => void saveWindowState(), 350);
+      saveTimer = setTimeout(() => void saveWindowState(), 400);
     };
-    window.on('resize', scheduleSaveBounds);
+    window.on('resize', () => {
+      if (!window || window.isDestroyed() || window.isMaximized() || window.isMinimized()) return;
+      scheduleSaveBounds();
+    });
+    window.on('move', () => {
+      if (!window || window.isDestroyed() || window.isMaximized() || window.isMinimized()) return;
+      scheduleSaveBounds();
+    });
     window.on('close', (event) => {
       void saveWindowState();
       if (!testing && !isQuitting) {
@@ -1100,6 +1316,10 @@ if (testing || hasSingleInstanceLock) {
     window.on('unmaximize', () => {
       scheduleSaveBounds();
       window?.webContents.send('win:state', { maximized: false });
+    });
+    window.webContents.on('did-finish-load', () => {
+      if (!window || window.isDestroyed()) return;
+      window.webContents.send('win:state', { maximized: window.isMaximized() });
     });
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', (event) => event.preventDefault());

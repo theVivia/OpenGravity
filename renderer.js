@@ -328,28 +328,161 @@ function setEcoStatus(msg = '', isError = false) {
 // ============================================================
 // Frameless Window Controls & Markdown Link Handlers
 // ============================================================
-byId('win-min').addEventListener('click', () => window.harness.winMinimize());
-byId('win-max').addEventListener('click', () => window.harness.winMaximize());
-byId('win-close').addEventListener('click', () => window.harness.winClose());
-
-window.harness.subscribeWinState(({ maximized }) => {
-  byId('win-max').innerHTML = maximized
+function applyWinMaximizedUI(maximized) {
+  const isMax = Boolean(maximized);
+  document.body.classList.toggle('maximized', isMax);
+  const btn = byId('win-max');
+  if (!btn) return;
+  btn.setAttribute('aria-label', isMax ? '还原窗口' : '最大化');
+  btn.title = isMax ? '还原窗口' : '最大化';
+  btn.innerHTML = isMax
     ? '<svg viewBox="0 0 12 12" width="11" height="11"><rect x="2" y="3.5" width="6.5" height="6.5" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M3.8 3.5V2h6.2v6.2H8.5" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>'
     : '<svg viewBox="0 0 12 12" width="11" height="11"><rect x="2.2" y="2.2" width="7.6" height="7.6" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>';
-});
+}
 
-document.querySelector('.titlebar').addEventListener('dblclick', (e) => {
-  if (e.target.closest('button, input, select, .conn-wrap')) return;
-  void window.harness.winMaximize();
+byId('win-min').addEventListener('click', () => window.harness.winMinimize());
+byId('win-max').addEventListener('click', async () => {
+  const maximized = await window.harness.winMaximize();
+  applyWinMaximizedUI(maximized);
 });
+byId('win-close').addEventListener('click', () => window.harness.winClose());
+
+window.harness.subscribeWinState(({ maximized }) => applyWinMaximizedUI(maximized));
+window.harness.winIsMaximized().then(applyWinMaximizedUI).catch(() => {});
+
+// Pause heavy GPU effects while dragging window edges so frameless resizing stays 60fps
+(() => {
+  let resizeTimer = 0;
+  window.addEventListener('resize', () => {
+    document.body.classList.add('resizing');
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      document.body.classList.remove('resizing');
+    }, 160);
+  }, { passive: true });
+})();
+
+const ctxMenuEl = byId('ctx-menu');
+
+function closeContextMenu() {
+  if (ctxMenuEl) {
+    ctxMenuEl.hidden = true;
+    ctxMenuEl.replaceChildren();
+  }
+}
+
+function joinWorkspacePath(rel = '') {
+  if (!directory) return rel;
+  if (!rel) return directory;
+  const sep = directory.includes('\\') ? '\\' : '/';
+  const cleanBase = directory.replace(/[\\/]+$/, '');
+  const cleanRel = rel.replace(/^[\\/]+/, '').replace(/[\\/]+/g, sep);
+  return cleanBase + sep + cleanRel;
+}
+
+function toFileUrl(absPath) {
+  if (!absPath) return '';
+  if (/^file:\/\//i.test(absPath)) return absPath;
+  const normalized = absPath.replace(/\\/g, '/');
+  return normalized.startsWith('/') ? 'file://' + encodeURI(normalized) : 'file:///' + encodeURI(normalized);
+}
+
+function copyText(text, statusHint = '') {
+  if (!text) return;
+  navigator.clipboard?.writeText(String(text)).catch(() => {});
+  if (statusHint) editorStatus(statusHint);
+}
+
+function openContextMenu(x, y, items) {
+  if (!ctxMenuEl) return;
+  sessionMenuEl.hidden = true;
+  addCtxMenu.hidden = true;
+  permModeMenu.hidden = true;
+  ctxMenuEl.replaceChildren();
+  for (const item of items) {
+    if (!item) continue;
+    if (item === 'sep') {
+      ctxMenuEl.append(document.createElement('hr'));
+      continue;
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    if (item.danger) btn.classList.add('danger');
+    if (item.disabled) btn.disabled = true;
+    const labelSpan = document.createElement('span');
+    labelSpan.textContent = item.label;
+    btn.append(labelSpan);
+    if (item.hint) {
+      const hintSpan = document.createElement('small');
+      hintSpan.className = 'ctx-hint';
+      hintSpan.textContent = item.hint;
+      btn.append(hintSpan);
+    }
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeContextMenu();
+      Promise.resolve(item.action?.()).catch(notice);
+    });
+    ctxMenuEl.append(btn);
+  }
+  ctxMenuEl.style.left = '0px';
+  ctxMenuEl.style.top = '0px';
+  ctxMenuEl.hidden = false;
+  const w = ctxMenuEl.offsetWidth || 210;
+  const h = ctxMenuEl.offsetHeight || 220;
+  ctxMenuEl.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, x)) + 'px';
+  ctxMenuEl.style.top = Math.max(8, Math.min(window.innerHeight - h - 8, y)) + 'px';
+}
+
+document.addEventListener('click', (e) => {
+  if (ctxMenuEl && !ctxMenuEl.hidden && !ctxMenuEl.contains(e.target)) closeContextMenu();
+});
+window.addEventListener('blur', closeContextMenu);
+
+async function switchToProject(dir) {
+  if (!dir) return;
+  registerProject(dir);
+  try {
+    showDirectory(await window.harness.restoreWorkspace(dir));
+  } catch {
+    showDirectory(dir);
+  }
+  updateHistory();
+}
+
+function openProjectContextMenu(dir, label, x, y) {
+  if (!dir) return;
+  openContextMenu(x, y, [
+    { label: '＋ 在此项目中新建会话', action: () => newSessionInProject(dir) },
+    { label: '切换为当前工作区', action: () => switchToProject(dir) },
+    { label: '打开代码工作台', action: async () => { await switchToProject(dir); toggleWorkbench(true); } },
+    { label: '打开集成终端', action: async () => { await switchToProject(dir); toggleTerminal(true); } },
+    'sep',
+    { label: '在资源管理器中打开', action: () => window.harness.openFolder(dir) },
+    { label: '在系统终端打开 (PowerShell)', action: () => window.harness.openInTerminal(dir) },
+    { label: '在外部编辑器打开', hint: 'Code / Cursor', action: () => window.harness.openInEditor(dir) },
+    { label: '复制项目路径', action: () => copyText(dir, `已复制路径 ${dir}`) },
+    'sep',
+    {
+      label: `从侧边栏移除「${label}」`,
+      danger: true,
+      action: () => {
+        const key = normDirKey(dir);
+        savedProjects = savedProjects.filter((p) => normDirKey(p) !== key);
+        try { localStorage.setItem('hachimi-projects-v1', JSON.stringify(savedProjects)); } catch {}
+        updateHistory();
+      }
+    }
+  ]);
+}
 
 window.onMarkdownLink = (url) => {
   window.harness.openExternal(url).catch(notice);
 };
 
-window.onMarkdownFileLink = async (fileUrl) => {
+window.onMarkdownFileLink = async (fileUrl, mode = 'auto') => {
   try {
-    const res = await window.harness.openLocalFile(fileUrl);
+    const res = await window.harness.openLocalFile(fileUrl, mode);
     if (res?.openedInWorkbench && res.relative) {
       toggleWorkbench(true);
       await openFile(res.relative);
@@ -357,6 +490,22 @@ window.onMarkdownFileLink = async (fileUrl) => {
     }
   } catch (err) {
     notice(err);
+  }
+};
+
+window.onMarkdownQuestionSubmit = (answerText, { sendNow = true } = {}) => {
+  const text = String(answerText || '').trim();
+  if (!text) return;
+  if (sendNow) {
+    promptInput.value = text;
+    autoGrowPrompt();
+    refresh();
+    void send();
+  } else {
+    promptInput.value = promptInput.value ? `${promptInput.value.trimEnd()}\n${text}` : text;
+    autoGrowPrompt();
+    refresh();
+    promptInput.focus();
   }
 };
 
@@ -507,11 +656,6 @@ byId('character-pack').addEventListener('change', (e) => {
   saveAppearance();
 });
 
-byId('appearance').addEventListener('click', () => {
-  syncAppearanceInputs();
-  byId('settings').showModal();
-});
-
 const themeKeys = ['intensity', 'hue', 'opacity', 'portrait-opacity', 'motion', 'size'];
 byId('import-theme').addEventListener('click', async () => {
   try {
@@ -611,6 +755,27 @@ function renderTabs() {
     close.addEventListener('click', (e) => { e.stopPropagation(); closeTab(tab); });
     btn.append(label, close);
     btn.addEventListener('click', () => activateTab(tab));
+    btn.addEventListener('auxclick', (e) => {
+      if (e.button === 1) { e.preventDefault(); closeTab(tab); }
+    });
+    btn.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const abs = joinWorkspacePath(tab.path);
+      openContextMenu(e.clientX, e.clientY, [
+        { label: '关闭当前标签', action: () => closeTab(tab) },
+        { label: '关闭其他标签', disabled: openTabs.length <= 1, action: () => { [...openTabs].forEach((t) => { if (t !== tab) closeTab(t); }); } },
+        { label: '关闭全部标签', action: () => { [...openTabs].forEach((t) => closeTab(t)); } },
+        'sep',
+        { label: '用系统默认程序打开', action: () => window.harness.openPath(abs) },
+        { label: '在资源管理器中定位', action: () => window.harness.revealPath(abs) },
+        { label: '在外部编辑器打开', action: () => window.harness.openInEditor(abs) },
+        'sep',
+        { label: '复制相对路径', action: () => copyText(tab.path, `已复制 ${tab.path}`) },
+        { label: '复制绝对路径', action: () => copyText(abs, `已复制 ${abs}`) },
+        { label: '复制 file:// 链接', action: () => copyText(toFileUrl(abs), '已复制 file:// 链接') }
+      ]);
+    });
     bar.append(btn);
   }
 }
@@ -620,6 +785,8 @@ function updateFileButtons() {
   byId('file-save').disabled = fileAction || !activeTab || !dirty;
   byId('file-diff').disabled = fileAction || !activeTab;
   byId('file-attach').disabled = fileAction || !activeTab;
+  byId('file-open-ext').disabled = !activeTab;
+  byId('file-reveal').disabled = !activeTab;
   const isMd = Boolean(activeTab && /\.md$/i.test(activeTab.path));
   byId('file-preview').hidden = !isMd;
   byId('file-name').textContent = activeTab?.path ?? '选择一个文件';
@@ -787,6 +954,33 @@ async function renderTree(parent, relative, revision) {
         const title = document.createElement('summary');
         const body = document.createElement('div');
         title.textContent = row.name;
+        title.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const abs = joinWorkspacePath(child);
+          openContextMenu(e.clientX, e.clientY, [
+            { label: '在此目录新建文件', action: () => promptCreateEntry(false, child + '/') },
+            { label: '在此目录新建文件夹', action: () => promptCreateEntry(true, child + '/') },
+            'sep',
+            { label: '在资源管理器中打开', action: () => window.harness.openPath(abs) },
+            { label: '在系统终端打开', action: () => window.harness.openInTerminal(abs) },
+            { label: '在外部编辑器打开', action: () => window.harness.openInEditor(abs) },
+            'sep',
+            { label: '复制相对路径', action: () => copyText(child, `已复制 ${child}`) },
+            { label: '复制绝对路径', action: () => copyText(abs, `已复制 ${abs}`) },
+            'sep',
+            {
+              label: '删除目录',
+              danger: true,
+              action: async () => {
+                await window.harness.removeEntry(child);
+                reloadTree();
+                void refreshGitStatus();
+                editorStatus(`已删除目录 ${child}`);
+              }
+            }
+          ]);
+        });
         folder.append(title, body);
         folder.addEventListener('toggle', () => {
           if (folder.open && !body.childNodes.length) void renderTree(body, child, revision);
@@ -795,6 +989,44 @@ async function renderTree(parent, relative, revision) {
       } else {
         const rowWrap = document.createElement('div');
         rowWrap.className = 'tree-row' + (activeTab?.path === child ? ' active' : '');
+        rowWrap.dataset.path = child;
+        rowWrap.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const abs = joinWorkspacePath(child);
+          openContextMenu(e.clientX, e.clientY, [
+            { label: '在工作台打开', action: () => openFile(child) },
+            { label: '用系统默认程序打开', action: () => window.harness.openPath(abs) },
+            { label: '在资源管理器中定位', action: () => window.harness.revealPath(abs) },
+            { label: '在外部编辑器打开', action: () => window.harness.openInEditor(abs) },
+            'sep',
+            {
+              label: '附加到对话上下文 (@)',
+              action: async () => {
+                const res = await window.harness.readFile(child);
+                addTextAttachment(child, `以下是工作区文件 \`${child}\` 的内容：\n\`\`\`\n${res.text.slice(0, 12000)}\n\`\`\``);
+                promptInput.focus();
+              }
+            },
+            { label: '复制相对路径', action: () => copyText(child, `已复制 ${child}`) },
+            { label: '复制绝对路径', action: () => copyText(abs, `已复制 ${abs}`) },
+            { label: '复制 file:// 链接', action: () => copyText(toFileUrl(abs), '已复制 file:// 链接') },
+            'sep',
+            { label: '重命名', action: () => startInlineRename(rowWrap, child, row.name) },
+            {
+              label: '删除文件',
+              danger: true,
+              action: async () => {
+                await window.harness.removeEntry(child);
+                const tab = openTabs.find((t) => t.path === child);
+                if (tab) { tab.draft = tab.initial; closeTab(tab); }
+                reloadTree();
+                void refreshGitStatus();
+                editorStatus(`已删除 ${child}`);
+              }
+            }
+          ]);
+        });
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'tree-file-btn';
@@ -907,7 +1139,7 @@ function reloadTree() {
   else root.textContent = '请先选择工作区';
 }
 
-function promptCreateEntry(isDir) {
+function promptCreateEntry(isDir, prefix = '') {
   if (!directory) { editorStatus('请先选择工作区。'); return; }
   const tree = byId('file-tree');
   const existing = tree.querySelector('.inline-create');
@@ -916,6 +1148,7 @@ function promptCreateEntry(isDir) {
   form.className = 'inline-create';
   const input = document.createElement('input');
   input.type = 'text';
+  input.value = prefix;
   input.placeholder = isDir ? '新文件夹路径（如 src/utils）' : '新文件路径（如 notes.md）';
   input.style.cssText = 'width:100%;padding:5px 7px;margin-bottom:6px;border-radius:6px;border:1px solid var(--accent);background:#120f1c;font-size:12px;';
   form.append(input);
@@ -1012,6 +1245,14 @@ byId('wb-close').addEventListener('click', () => toggleWorkbench(false));
 byId('file-refresh').addEventListener('click', () => { void refreshGitStatus(); reloadTree(); });
 byId('file-reload').addEventListener('click', () => { if (activeTab) void openFile(activeTab.path, true); });
 byId('file-save').addEventListener('click', saveFile);
+byId('file-open-ext').addEventListener('click', () => {
+  if (!activeTab) return;
+  window.harness.openPath(joinWorkspacePath(activeTab.path)).catch(notice);
+});
+byId('file-reveal').addEventListener('click', () => {
+  if (!activeTab) return;
+  window.harness.revealPath(joinWorkspacePath(activeTab.path)).catch(notice);
+});
 byId('file-attach').addEventListener('click', () => {
   if (!activeTab) return;
   addTextAttachment(activeTab.path, `以下是工作区文件 \`${activeTab.path}\` 的内容：\n\`\`\`\n${editor.value.slice(0, 12000)}\n\`\`\``);
@@ -1558,7 +1799,7 @@ byId('rail-mcp').addEventListener('click', () => openEcoDialog('mcp'));
 byId('rail-git').addEventListener('click', () => toggleWorkbench());
 byId('rail-term').addEventListener('click', () => toggleTerminal());
 byId('rail-theme').addEventListener('click', () => { syncAppearanceInputs(); byId('settings').showModal(); });
-byId('rail-eco').addEventListener('click', () => openEcoDialog('kernel'));
+byId('rail-eco').addEventListener('click', () => openEcoDialog('discover'));
 byId('git-changes-bar').addEventListener('click', () => toggleWorkbench(true));
 
 // Live Cloud Quota (official `agy -p "/usage" --output-format json`, 0 token cost) + Context Usage
@@ -1841,6 +2082,7 @@ byId('palette-input').addEventListener('keydown', (e) => {
 function updateMcpBadge() {
   const enabledCount = (ecosystem.mcpServers || []).filter((m) => m.enabled).length;
   const badge = byId('mcp-badge');
+  if (!badge) return;
   badge.textContent = String(enabledCount);
   badge.hidden = enabledCount === 0;
 }
@@ -2045,7 +2287,6 @@ function openEcoDialog(tabName = 'discover') {
   byId('eco-dialog').showModal();
 }
 
-byId('eco-open').addEventListener('click', () => openEcoDialog('discover'));
 byId('eco-close').addEventListener('click', () => byId('eco-dialog').close());
 for (const tab of document.querySelectorAll('.eco-tab')) {
   tab.addEventListener('click', () => {
@@ -2774,6 +3015,18 @@ byId('plan-dock-clear').addEventListener('click', (e) => {
   clearPlanDock(true);
 });
 
+byId('plan-dock-done').addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  if (!currentPlanEntries?.length) return;
+  planPaused = false;
+  const next = currentPlanEntries.map((entry) => ({
+    ...entry,
+    status: entry.status === 'failed' ? 'failed' : 'completed'
+  }));
+  showPlan({ entries: next });
+});
+
 byId('plan-dock-pause').addEventListener('click', async (e) => {
   e.preventDefault();
   e.stopPropagation();
@@ -2839,10 +3092,63 @@ byId('plan-dock-add').addEventListener('click', (e) => {
   });
 });
 
+function extractGoalDirective(rawText) {
+  const text = String(rawText || '');
+  if (/<!--\s*GOAL_COMPLETE\s*-->/i.test(text)) return 'completed';
+  if (/<!--\s*GOAL_CANCELLED\s*-->/i.test(text)) return 'cancelled';
+  return null;
+}
+
+function stripGoalDirectives(rawText) {
+  return String(rawText || '').replace(/\s*<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->\s*/gi, '\n').trimEnd();
+}
+
+function finalizePlanEntries(entries, { stopReason = '', assistantText = '', paused = false } = {}) {
+  if (!Array.isArray(entries) || !entries.length) return { entries, changed: false };
+  const directive = extractGoalDirective(assistantText);
+  if (directive === 'completed') {
+    let changed = false;
+    const next = entries.map((e) => {
+      if (e.status !== 'completed' && e.status !== 'failed') { changed = true; return { ...e, status: 'completed' }; }
+      return e;
+    });
+    return { entries: next, changed };
+  }
+  if (directive === 'cancelled') {
+    let changed = false;
+    const next = entries.map((e) => {
+      if (e.status === 'in_progress') { changed = true; return { ...e, status: 'failed' }; }
+      return e;
+    });
+    return { entries: next, changed };
+  }
+  // Normal turn completion without cancel/pause/quota warning
+  const cleanText = stripGoalDirectives(assistantText).trim();
+  const isNormalEnd = (!stopReason || stopReason === 'end_turn') && !paused && cleanText.length > 0 && !classifySystemAlert(cleanText);
+  if (!isNormalEnd) return { entries, changed: false };
+
+  const allSeeded = entries.every((e) => Boolean(e.seeded)) || (entries.length === 1 && /^(目标|计划)：/.test(entries[0].content || ''));
+  const hasPending = entries.some((e) => e.status === 'pending');
+  const hasInProgress = entries.some((e) => e.status === 'in_progress');
+  if (allSeeded || (!hasPending && hasInProgress)) {
+    let changed = false;
+    const next = entries.map((e) => {
+      if (e.status === 'in_progress' || (allSeeded && e.status === 'pending')) {
+        changed = true;
+        return { ...e, status: 'completed' };
+      }
+      return e;
+    });
+    return { entries: next, changed };
+  }
+  return { entries, changed: false };
+}
+
 function showPlan(update, { persist = true } = {}) {
   const entries = (update?.entries ?? []).filter((e) => e && (e.content || e.title)).map((e) => ({
     content: String(e.content ?? e.title ?? '').trim(),
-    status: e.status || 'pending'
+    status: e.status || 'pending',
+    seeded: Boolean(e.seeded)
   }));
   if (!entries.length) {
     clearPlanDock(persist);
@@ -2854,6 +3160,7 @@ function showPlan(update, { persist = true } = {}) {
   const titleEl = byId('plan-dock-title');
   const countEl = byId('plan-dock-count');
   const pauseBtn = byId('plan-dock-pause');
+  const doneBtn = byId('plan-dock-done');
 
   const normStatus = (raw) => {
     if (raw === 'done' || raw === 'completed') return 'completed';
@@ -2947,6 +3254,7 @@ function showPlan(update, { persist = true } = {}) {
   dock.classList.toggle('all-done', allDone);
   if (!wasAllDone && allDone) triggerFinishGlow(dock);
 
+  if (doneBtn) doneBtn.hidden = allDone;
   if (pauseBtn) {
     pauseBtn.hidden = allDone;
     pauseBtn.textContent = planPaused ? '继续' : '暂停';
@@ -2968,12 +3276,15 @@ function showPlan(update, { persist = true } = {}) {
 function seedGoalPlan(userText) {
   const m = String(userText || '').trim().match(/^\/(goal|plan)\s+(.+)$/is);
   if (!m) return;
-  const label = m[2].replace(/\s+/g, ' ').trim().slice(0, 120);
+  const firstLine = m[2].split(/\r?\n/).map((s) => s.trim()).find(Boolean) || m[2];
+  const label = firstLine.replace(/\s+/g, ' ').trim().slice(0, 84);
   if (!label) return;
+  planPaused = false;
   showPlan({
     entries: [{
       content: `${m[1].toLowerCase() === 'goal' ? '目标' : '计划'}：${label}`,
-      status: 'in_progress'
+      status: 'in_progress',
+      seeded: true
     }]
   });
 }
@@ -2985,14 +3296,20 @@ function flushReplyRender() {
   }
   if (!reply) return;
   const following = messages.scrollHeight - messages.scrollTop <= messages.clientHeight + 56;
-  reply.dataset.raw = replyRaw;
-  window.renderMarkdown(reply, replyRaw);
-  const alert = classifySystemAlert(replyRaw);
+  const cleanRaw = stripGoalDirectives(replyRaw);
+  reply.dataset.raw = cleanRaw;
+  window.renderMarkdown(reply, cleanRaw);
+  const alert = classifySystemAlert(cleanRaw);
   reply.classList.toggle('alert-warning', Boolean(alert));
   if (alert && !reply.dataset.alertShown) {
     reply.dataset.alertShown = '1';
     notice(alert.raw);
     if (alert.isQuota && !isSmokeMode) void refreshUsageStats(true);
+  }
+  const directive = extractGoalDirective(replyRaw);
+  if (directive && currentPlanEntries?.length) {
+    const fin = finalizePlanEntries(currentPlanEntries, { assistantText: replyRaw });
+    if (fin.changed) showPlan({ entries: fin.entries });
   }
   if (following) messages.scrollTop = messages.scrollHeight;
 }
@@ -3067,8 +3384,9 @@ function handleBackgroundAcpEvent(slot, type, data) {
       if (slot.thoughtTimeEl) slot.thoughtTimeEl.textContent = slot.thoughtRaw.trim() ? '点击展开/收起' : '';
     }
     if (slot.reply && slot.replyRaw) {
-      slot.reply.dataset.raw = slot.replyRaw;
-      window.renderMarkdown(slot.reply, slot.replyRaw);
+      const cleanBg = stripGoalDirectives(slot.replyRaw);
+      slot.reply.dataset.raw = cleanBg;
+      window.renderMarkdown(slot.reply, cleanBg);
     }
     slot.finishStreaming?.();
     return;
@@ -3117,8 +3435,9 @@ function handleBackgroundAcpEvent(slot, type, data) {
         slot.replyRaw = '';
       }
       slot.replyRaw += data.content.text;
-      slot.reply.dataset.raw = slot.replyRaw;
-      window.renderMarkdown(slot.reply, slot.replyRaw);
+      const cleanBg = stripGoalDirectives(slot.replyRaw);
+      slot.reply.dataset.raw = cleanBg;
+      window.renderMarkdown(slot.reply, cleanBg);
     }
     if (data.sessionUpdate === 'plan' && data.entries?.length) {
       slot.planEntries = data.entries;
@@ -3693,7 +4012,16 @@ async function dispatchTurn(payload) {
       finishThinkingIndicator(true);
       finishStreaming = null;
       busy = false;
-      turn.assistant = replyRaw || reply?.textContent || '';
+      const rawAssistant = replyRaw || reply?.textContent || '';
+      turn.assistant = stripGoalDirectives(rawAssistant);
+      if (currentPlanEntries?.length) {
+        const fin = finalizePlanEntries(currentPlanEntries, {
+          stopReason,
+          assistantText: rawAssistant,
+          paused: planPaused
+        });
+        if (fin.changed) showPlan({ entries: fin.entries });
+      }
       updateHistory();
       characterState(turn.assistant ? '完成' : '待机');
       void refreshGitStatus();
@@ -3714,7 +4042,26 @@ async function dispatchTurn(payload) {
         bgSlot.busy = false;
         bgSlot.finishStreaming = null;
         bgSlot.turnStatus = stopReason === 'cancelled' ? '已停止' : '';
-        turn.assistant = bgSlot.replyRaw || bgSlot.reply?.textContent || '';
+        const rawBg = bgSlot.replyRaw || bgSlot.reply?.textContent || '';
+        turn.assistant = stripGoalDirectives(rawBg);
+        if (bgSlot.planEntries?.length) {
+          const fin = finalizePlanEntries(bgSlot.planEntries, {
+            stopReason,
+            assistantText: rawBg,
+            paused: Boolean(bgSlot.planPaused)
+          });
+          if (fin.changed) {
+            bgSlot.planEntries = fin.entries;
+            const bgKey = workstateKey(runThread);
+            const prevSaved = persistedWorkstates[bgKey] || {};
+            persistedWorkstates[bgKey] = {
+              ...prevSaved,
+              plan: { entries: bgSlot.planEntries, paused: Boolean(bgSlot.planPaused), hidden: Boolean(bgSlot.planHidden) },
+              updatedAt: Date.now()
+            };
+            try { localStorage.setItem(WORKSTATE_KEY, JSON.stringify(persistedWorkstates)); } catch {}
+          }
+        }
       }
       if (runThread.id) {
         const meta = getMeta(runThread.id);
@@ -3735,15 +4082,30 @@ function getMeta(id) {
   return sessionMeta[id] || {};
 }
 
-function openSessionMenu(thread, anchorBtn) {
+function openSessionMenu(thread, anchorBtn, clientX = null, clientY = null) {
+  closeContextMenu();
   activeContextSession = thread;
   const meta = getMeta(thread.id);
   byId('sact-pin-btn').textContent = meta.pinned ? '取消置顶' : '置顶';
   byId('sact-unread-btn').textContent = meta.unread ? '标记已读' : '标记未读';
   byId('sact-archive-btn').textContent = meta.archived ? '取消归档' : '归档';
-  const rect = anchorBtn.getBoundingClientRect();
-  sessionMenuEl.style.left = Math.min(window.innerWidth - 190, Math.max(8, rect.right - 160)) + 'px';
-  sessionMenuEl.style.top = Math.min(window.innerHeight - 260, rect.bottom + 4) + 'px';
+  const openDirBtn = byId('sact-open-dir-btn');
+  if (openDirBtn) openDirBtn.hidden = !thread.directory;
+  let left;
+  let top;
+  if (Number.isFinite(clientX) && Number.isFinite(clientY)) {
+    left = clientX;
+    top = clientY;
+  } else if (anchorBtn) {
+    const rect = anchorBtn.getBoundingClientRect();
+    left = rect.right - 160;
+    top = rect.bottom + 4;
+  } else {
+    left = 120;
+    top = 120;
+  }
+  sessionMenuEl.style.left = Math.min(window.innerWidth - 200, Math.max(8, left)) + 'px';
+  sessionMenuEl.style.top = Math.min(window.innerHeight - 300, Math.max(8, top)) + 'px';
   sessionMenuEl.hidden = false;
 }
 
@@ -3790,6 +4152,8 @@ sessionMenuEl.addEventListener('click', async (e) => {
     sessionMeta[target.id] = { ...meta, unread: !meta.unread };
     saveSessionMeta();
     updateHistory();
+  } else if (act === 'open-dir') {
+    if (target.directory) window.harness.openFolder(target.directory).catch(notice);
   } else if (act === 'copy-id') {
     navigator.clipboard?.writeText(target.session || target.id).catch(() => {});
   } else if (act === 'export') {
@@ -3888,6 +4252,12 @@ function renderSessionRow(thread) {
   more.addEventListener('click', (e) => {
     e.stopPropagation();
     openSessionMenu(thread, more);
+  });
+
+  rowWrap.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openSessionMenu(thread, null, e.clientX, e.clientY);
   });
 
   rowWrap.append(item, more);
@@ -3995,6 +4365,11 @@ function updateHistory() {
     head.append(nameEl, countEl);
 
     if (proj.dir) {
+      head.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openProjectContextMenu(proj.dir, proj.label, e.clientX, e.clientY);
+      });
       const addBtn = document.createElement('button');
       addBtn.type = 'button';
       addBtn.className = 'project-new-btn';
@@ -4527,6 +4902,86 @@ for (const dlg of document.querySelectorAll('dialog')) {
   });
 }
 
+byId('folder').addEventListener('contextmenu', (e) => {
+  if (!directory) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const label = directory.split(/[\\/]/).filter(Boolean).at(-1) || directory;
+  openProjectContextMenu(directory, label, e.clientX, e.clientY);
+});
+
+// Unified context menu for links, file links, chat messages, and editable text inputs
+document.addEventListener('contextmenu', (e) => {
+  if (e.defaultPrevented) return;
+  const target = e.target;
+  if (!target) return;
+
+  const fileLink = target.closest?.('.md-file-link');
+  if (fileLink) {
+    e.preventDefault();
+    const href = fileLink.dataset.href || fileLink.title || '';
+    if (!href) return;
+    openContextMenu(e.clientX, e.clientY, [
+      { label: '在代码工作台打开', action: () => window.onMarkdownFileLink(href, 'workbench') },
+      { label: '用系统默认程序打开', action: () => window.onMarkdownFileLink(href, 'external') },
+      { label: '在资源管理器中定位', action: () => window.onMarkdownFileLink(href, 'reveal') },
+      { label: '在外部编辑器打开', action: () => window.harness.openInEditor(href) },
+      'sep',
+      { label: '复制文件链接 / 路径', action: () => copyText(href) }
+    ]);
+    return;
+  }
+
+  const extLink = target.closest?.('.md-link');
+  if (extLink) {
+    e.preventDefault();
+    const href = extLink.dataset.href || extLink.title || '';
+    if (!href) return;
+    openContextMenu(e.clientX, e.clientY, [
+      { label: '在默认浏览器中打开', action: () => window.harness.openExternal(href) },
+      { label: '复制链接地址', action: () => copyText(href) }
+    ]);
+    return;
+  }
+
+  const isEditable = Boolean(target.closest?.('textarea, input:not([type="checkbox"]):not([type="range"]):not([type="file"])'));
+  const sel = window.getSelection?.()?.toString?.() || '';
+  if (isEditable) {
+    e.preventDefault();
+    const el = target.closest('textarea, input');
+    const hasSel = Boolean(sel) || (typeof el.selectionStart === 'number' && el.selectionEnd > el.selectionStart);
+    void window.harness.showEditMenu({ hasSelection: hasSel, isEditable: true });
+    return;
+  }
+
+  const msgEl = target.closest?.('.message');
+  if (msgEl) {
+    e.preventDefault();
+    const raw = msgEl.dataset.raw || msgEl.textContent || '';
+    openContextMenu(e.clientX, e.clientY, [
+      sel ? { label: '复制选中文本', action: () => copyText(sel) } : null,
+      { label: '复制整条消息', action: () => copyText(raw) },
+      {
+        label: sel ? '引用选中内容到输入框' : '引用此消息到输入框',
+        action: () => {
+          const quoteSrc = (sel || raw).trim().slice(0, 600);
+          const quoted = quoteSrc.split('\n').map((l) => '> ' + l).join('\n') + '\n\n';
+          promptInput.value = quoted + promptInput.value;
+          autoGrowPrompt();
+          refresh();
+          promptInput.focus();
+        }
+      }
+    ]);
+    return;
+  }
+
+  if (sel) {
+    e.preventDefault();
+    void window.harness.showEditMenu({ hasSelection: true, isEditable: false });
+  }
+});
+
 // Unified Escape handler (capture phase) for ALL popovers, floating menus, and modal dialogs
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape' || event.isComposing) return;
@@ -4538,7 +4993,7 @@ window.addEventListener('keydown', (event) => {
     closePopup();
     return;
   }
-  const popovers = [sessionMenuEl, addCtxMenu, permModeMenu, connPopover];
+  const popovers = [ctxMenuEl, sessionMenuEl, addCtxMenu, permModeMenu, connPopover];
   const openPopover = popovers.find((el) => el && !el.hidden);
   if (openPopover) {
     event.preventDefault();
@@ -4565,7 +5020,7 @@ window.addEventListener('keydown', (event) => {
 
   const paint = () => {
     rafId = 0;
-    if (document.body.classList.contains('still')) return;
+    if (document.body.classList.contains('still') || document.body.classList.contains('resizing')) return;
     document.documentElement.style.setProperty('--gx', lastX + 'px');
     document.documentElement.style.setProperty('--gy', lastY + 'px');
     document.body.classList.add('cursor-active');
@@ -4781,12 +5236,51 @@ window.runSmoke = async () => {
   const savedWork = JSON.parse(localStorage.getItem(WORKSTATE_KEY) ?? '{}')[workstateKey()];
   const persistedOk = Boolean(savedWork?.plan?.paused && savedWork.plan.entries?.length === 2);
   result.planEditPausePersist = planPausedOk && persistedOk;
+  // Verify manual 1-click finish, seeded /goal auto-completion, and GOAL_COMPLETE directive stripping
+  byId('plan-dock-done').click();
+  const manualDoneOk = byId('plan-dock').classList.contains('all-done') && byId('plan-dock-count').textContent === '2 / 2';
+  seedGoalPlan('/goal 完成最终交付验收');
+  const finSeed = finalizePlanEntries(currentPlanEntries, { stopReason: 'end_turn', assistantText: '全部完成 <!-- GOAL_COMPLETE -->' });
+  const seedAutoDoneOk = finSeed.changed && finSeed.entries.every((e) => e.status === 'completed') && stripGoalDirectives('全部完成 <!-- GOAL_COMPLETE -->') === '全部完成';
+  result.goalAutoCompletes = manualDoneOk && seedAutoDoneOk;
   clearPlanDock(true);
+  // Verify programmatic maximize -> unmaximize toggle and UI sync
+  const wasMax = await window.harness.winIsMaximized();
+  const afterMax = await window.harness.winMaximize();
+  applyWinMaximizedUI(afterMax);
+  const maxClassOk = afterMax !== wasMax && document.body.classList.contains('maximized') === afterMax;
+  const afterRestore = await window.harness.winMaximize();
+  applyWinMaximizedUI(afterRestore);
+  result.windowMaximizeToggle = maxClassOk && afterRestore === wasMax && document.body.classList.contains('maximized') === wasMax;
   notice('⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1m15s.');
   result.quotaAlertHighlight = !byId('notice').hidden && byId('notice').classList.contains('alert-warn') && byId('notice').textContent.includes('1m15s');
   notice('');
+  await Promise.all([
+    document.fonts.load('500 14px "Google Sans Flex"'),
+    document.fonts.load('500 13px "Google Sans Code"')
+  ]);
   const rootStyle = getComputedStyle(document.documentElement);
-  result.fontsConfigured = rootStyle.getPropertyValue('--font-sans').includes('Noto Sans') && rootStyle.getPropertyValue('--font-mono').includes('Google Sans Code');
+  result.fontsConfigured = rootStyle.getPropertyValue('--font-sans').includes('Google Sans Flex')
+    && rootStyle.getPropertyValue('--font-mono').includes('Google Sans Code')
+    && document.fonts.check('500 14px "Google Sans Flex"')
+    && document.fonts.check('500 13px "Google Sans Code"');
+  // Verify project repo right-click context menu & Escape dismissal
+  const projHead = byId('history').querySelector('.project-group-head');
+  projHead?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 160 }));
+  const projCtxShown = !ctxMenuEl.hidden && ctxMenuEl.textContent.includes('在资源管理器中打开') && ctxMenuEl.textContent.includes('在外部编辑器打开');
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  result.projectContextMenu = projCtxShown && ctxMenuEl.hidden;
+  // Verify editor toolbar external-open and reveal buttons exist
+  result.editorExternalButtons = Boolean(byId('file-open-ext') && byId('file-reveal'));
+  // Verify interactive ACP ask_question card renders clickable options & fills composer
+  const qaHost = document.createElement('div');
+  window.renderMarkdown(qaHost, '请选择默认方案?\n- [1] (Recommended) 方案 A `package.json`\n- [2] 方案 B');
+  const firstOpt = qaHost.querySelector('.qa-option');
+  firstOpt?.click();
+  const fillBtn = [...qaHost.querySelectorAll('.qa-footer button')].find((b) => b.textContent.includes('填入输入框'));
+  promptInput.value = '';
+  fillBtn?.click();
+  result.interactiveQaCard = Boolean(qaHost.querySelector('.qa-card') && firstOpt?.classList.contains('selected') && promptInput.value.includes('[1] 方案 A'));
   // Verify slash autocomplete preserves trailing text and lights up active command highlight
   promptInput.value = '/go 帮我优化布局';
   promptInput.setSelectionRange(3, 3);

@@ -8,7 +8,7 @@
   <link rel="icon" type="image/png" href="assets/icon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Code:ital,wght@0,400..700;1,400..700&family=Noto+Sans+SC:wght@400;500;600;700&family=Noto+Sans:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600;700&display=swap">
   <link rel="stylesheet" href="style.css">
   <script src="markdown.js" defer></script>
   <script src="renderer.js" defer></script>
@@ -26,6 +26,7 @@
   <div class="app-shell">
     <!-- Custom Frameless Titlebar -->
     <header class="titlebar">
+      <div class="titlebar-drag" aria-hidden="true"></div>
       <div class="tb-left">
         <div class="tb-brand">
           <img src="assets/icon.png" class="brand-icon" alt="Hachimi">
@@ -119,6 +120,7 @@
         </button>
         <button id="rail-mcp" type="button" class="rail-btn" title="MCP 服务器与社区插件">
           <svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7 3v3M11 3v3M5 6h8v2.5a4 4 0 0 1-8 0zM9 12.5V16"/></svg>
+          <span id="mcp-badge" class="rail-badge" hidden>0</span>
         </button>
         <button id="rail-git" type="button" class="rail-btn" title="Git 变更与差异">
           <svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="5.5" cy="4.5" r="1.7"/><circle cx="12.5" cy="6" r="1.7"/><circle cx="5.5" cy="13.5" r="1.7"/><path d="M5.5 6.2v5.6M12.5 7.7c0 3-3 3.5-7 4"/></svg>
@@ -131,7 +133,7 @@
         <button id="rail-theme" type="button" class="rail-btn" title="虹彩外观与角色">
           <svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="9" cy="9" r="6"/><path d="M9 3v12M3 9h12"/></svg>
         </button>
-        <button id="rail-eco" type="button" class="rail-btn" title="内核与生态设置">
+        <button id="rail-eco" type="button" class="rail-btn" title="生态中心与内核设置">
           <svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="5" height="5" rx="1.2"/><rect x="10" y="3" width="5" height="5" rx="1.2"/><rect x="3" y="10" width="5" height="5" rx="1.2"/><rect x="10" y="10" width="5" height="5" rx="1.2"/></svg>
         </button>
       </nav>
@@ -211,18 +213,6 @@
             </div>
           </div>
         </details>
-
-        <div class="sidebar-footer">
-          <button id="eco-open" class="side-button" type="button">
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.8l5.2 3v6.4L8 14.2l-5.2-3V4.8z"/><circle cx="8" cy="8" r="2"/></svg>
-            <span>生态与内核</span>
-            <em id="mcp-badge" class="mini-badge" hidden>0</em>
-          </button>
-          <button id="appearance" class="side-button" type="button">
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5v11M2.5 8h11"/></svg>
-            <span>虹彩外观与角色</span>
-          </button>
-        </div>
       </aside>
 
       <!-- Code Workbench -->
@@ -253,6 +243,8 @@
             <div id="editor-tabs" class="editor-tabs" aria-label="已打开文件"></div>
             <div class="workbench-bar editor-bar">
               <span id="file-name">选择一个文件</span>
+              <button id="file-open-ext" type="button" class="quiet" disabled title="用系统默认程序打开当前文件">外部打开</button>
+              <button id="file-reveal" type="button" class="quiet" disabled title="在资源管理器中定位当前文件">定位</button>
               <button id="file-attach" type="button" class="quiet" disabled title="将当前文件附加到对话上下文">发给 AI</button>
               <button id="file-preview" type="button" class="quiet" hidden>预览</button>
               <button id="file-diff" type="button" class="quiet" disabled>差异</button>
@@ -357,6 +349,7 @@
               <strong id="plan-dock-title">目标与执行计划</strong>
               <span id="plan-dock-count" class="plan-dock-count">0 / 0</span>
               <div class="plan-dock-acts">
+                <button id="plan-dock-done" type="button" class="plan-act-btn finish" title="标记当前目标全部完成">完成</button>
                 <button id="plan-dock-pause" type="button" class="plan-act-btn" title="暂停 / 继续当前目标">暂停</button>
                 <button id="plan-dock-add" type="button" class="plan-act-btn" title="新增计划步骤">＋步骤</button>
                 <button id="plan-dock-clear" type="button" class="plan-act-btn danger" title="删除整个目标与计划">清空</button>
@@ -449,18 +442,22 @@
     </div>
   </div>
 
-  <!-- Session Context Menu (Rename / Pin / Unread / Copy / Archive / Delete) -->
+  <!-- Session Context Menu (Rename / Pin / Unread / Copy / Export / Folder / Archive / Delete) -->
   <div id="session-menu" class="session-menu" hidden>
     <button type="button" data-sact="rename">重命名</button>
     <button type="button" data-sact="pin" id="sact-pin-btn">置顶</button>
     <button type="button" data-sact="unread" id="sact-unread-btn">标记未读</button>
     <hr>
+    <button type="button" data-sact="open-dir" id="sact-open-dir-btn">打开所属项目文件夹</button>
     <button type="button" data-sact="copy-id">复制会话 ID</button>
     <button type="button" data-sact="export">导出 Markdown</button>
     <hr>
     <button type="button" data-sact="archive" id="sact-archive-btn">归档</button>
     <button type="button" data-sact="delete" class="danger">删除</button>
   </div>
+
+  <!-- Universal Floating Context Menu (Projects / Files / Tabs / Links / Messages) -->
+  <div id="ctx-menu" class="session-menu ctx-menu" role="menu" hidden></div>
 
   <!-- Automations & Slash Workflows Dialog -->
   <dialog id="auto-dialog">

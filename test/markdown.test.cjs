@@ -89,3 +89,35 @@ test('renderMarkdown safely renders headings, 4-backtick code fences, links, fil
   assert.equal(root.findAll((n) => n.tag === 'script').length, 0);
   assert.ok(root.textContent.includes('<script>alert(1)</script>'));
 });
+
+test('renderMarkdown upgrades ACP ask_question choice lists into interactive cards and links bare URLs & local file paths', () => {
+  const doc = createStubDocument();
+  const root = doc.createElement('div');
+  const md = [
+    '请确认以下 2 个选项：',
+    '机器 GUI 画布默认尺寸采用哪种规格?',
+    '- [1] (Recommended) 扩展终端尺寸（默认 210×184）',
+    '- [2] 严格原版尺寸（全线 176×166）',
+    '',
+    'UI 制作工作台放在哪个目录?',
+    '- [1] (Recommended) 仓库内独立目录 `tools/ui.json`',
+    '- [2] 仓库外同级目录 https://github.com/theVivia/OpenGravity'
+  ].join('\n');
+
+  renderMarkdown(root, md);
+
+  const cards = root.findAll((n) => n.className === 'qa-card');
+  assert.equal(cards.length, 1);
+  const groups = root.findAll((n) => n.className === 'qa-group');
+  assert.equal(groups.length, 2);
+  const options = root.findAll((n) => n.tag === 'button' && n.className.includes('qa-option'));
+  assert.equal(options.length, 4);
+  const recBadges = root.findAll((n) => n.className === 'qa-rec');
+  assert.equal(recBadges.length, 2);
+  const fileLinks = root.findAll((n) => n.className === 'md-file-link');
+  assert.equal(fileLinks.length, 1);
+  assert.equal(fileLinks[0].title, 'tools/ui.json');
+  const bareLinks = root.findAll((n) => n.className === 'md-link');
+  assert.equal(bareLinks.length, 1);
+  assert.equal(bareLinks[0].title, 'https://github.com/theVivia/OpenGravity');
+});
