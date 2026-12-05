@@ -367,20 +367,37 @@
         const head = doc.createElement('div');
         head.className = 'md-code-head';
         const badge = doc.createElement('span');
+        badge.className = 'md-code-lang';
         badge.textContent = lang;
+        const headActs = doc.createElement('div');
+        headActs.className = 'md-code-acts';
+        const lowerLang = String(lang || '').toLowerCase();
+        if (['html', 'htm', 'svg', 'md', 'markdown'].includes(lowerLang)) {
+          const prevBtn = doc.createElement('button');
+          prevBtn.type = 'button';
+          prevBtn.className = 'md-copy-btn md-preview-btn';
+          prevBtn.textContent = '右侧预览';
+          prevBtn.addEventListener?.('click', () => {
+            if (typeof window !== 'undefined') {
+              window.onMarkdownCodePreview?.(lowerLang, codeText);
+            }
+          });
+          headActs.append(prevBtn);
+        }
         const copyBtn = doc.createElement('button');
         copyBtn.type = 'button';
         copyBtn.className = 'md-copy-btn';
-        copyBtn.textContent = '复制';
+        copyBtn.textContent = '复制代码';
         copyBtn.addEventListener?.('click', () => {
           if (typeof navigator !== 'undefined') {
             navigator.clipboard?.writeText(codeText).then(() => {
               copyBtn.textContent = '已复制';
-              setTimeout(() => { copyBtn.textContent = '复制'; }, 1400);
+              setTimeout(() => { copyBtn.textContent = '复制代码'; }, 1400);
             }).catch(() => {});
           }
         });
-        head.append(badge, copyBtn);
+        headActs.append(copyBtn);
+        head.append(badge, headActs);
         const pre = doc.createElement('pre');
         const codeEl = doc.createElement('code');
         codeEl.append(highlightCode(doc, codeText));

@@ -210,7 +210,7 @@ class EcosystemStore {
     const id = 'pack-' + randomUUID().slice(0, 8);
     const dest = path.join(this.packsDir, id);
     await fs.mkdir(dest, { recursive: true });
-    const poseNames = ['idle', 'thinking', 'writing', 'asking', 'happy'];
+    const poseNames = ['idle', 'thinking', 'writing', 'asking', 'happy', 'error'];
     const poses = {};
     for (const pose of poseNames) {
       const rel = manifest.poses?.[pose];

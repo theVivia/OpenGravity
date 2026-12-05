@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; connect-src 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; media-src 'self' blob: data:; frame-src data: blob:; connect-src 'none'; base-uri 'none'">
   <title>Hachimi</title>
   <link rel="icon" type="image/png" href="assets/icon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -41,7 +41,7 @@
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/></svg>
             <span id="directory">选择项目目录</span>
           </button>
-          <span id="git-badge" class="git-badge" hidden></span>
+          <button id="git-badge" type="button" class="git-badge" title="点击打开代码工作台查看当前仓库 Git 变更" hidden></button>
           <button id="open-folder" type="button" class="tb-icon-btn sm" title="在资源管理器中打开" hidden>
             <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6 3h7v7M13 3L6.5 9.5"/></svg>
           </button>
@@ -66,6 +66,10 @@
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 5l3 3-3 3M8 11h5"/></svg>
             <span>终端</span>
           </button>
+          <button id="preview-toggle" type="button" class="seg-btn" aria-pressed="false" title="右侧预览面板（图片 / HTML / SVG / PDF / Markdown / 代码）">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M10 2.5v11"/></svg>
+            <span>预览</span>
+          </button>
           <button id="export-chat" type="button" class="seg-btn" title="导出对话为 Markdown">
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2.5v7M5 6.5L8 9.5l3-3M3 12.5h10"/></svg>
             <span>导出</span>
@@ -85,7 +89,8 @@
             <div class="conn-pop-actions">
               <button id="conn-pop-reconnect" type="button" class="quiet">重新连接</button>
               <button id="conn-pop-disconnect" type="button" class="quiet danger">断开连接</button>
-              <button id="conn-pop-login" type="button" class="quiet">终端登录 / 切换账号</button>
+              <button id="conn-pop-login" type="button" class="quiet">登录 / 切换账号（支持粘贴授权码）</button>
+              <button id="conn-pop-update" type="button" class="quiet">检查 / 更新 Antigravity CLI</button>
               <button id="conn-pop-eco" type="button" class="quiet">管理 MCP 与内核设置</button>
             </div>
           </div>
@@ -360,12 +365,6 @@
           </details>
           <!-- Queued / Interrupt-Send Messages Bar -->
           <div id="queue-bar" class="queue-bar" hidden></div>
-          <button id="git-changes-bar" class="git-changes-bar" type="button" hidden>
-            <span id="git-changes-files">0 files changed</span>
-            <em id="git-changes-ins" class="ins">+0</em>
-            <em id="git-changes-del" class="del">-0</em>
-            <span class="git-changes-arrow">查看差异 ›</span>
-          </button>
           <div id="notice" role="status" hidden></div>
           <div id="permissions" aria-live="polite"></div>
           <div id="composer-popup" class="composer-popup" hidden></div>
@@ -411,12 +410,44 @@
           </div>
 
           <form id="composer" class="composer">
+            <div id="quote-bar" class="quote-bar" hidden>
+              <div class="quote-bar-main">
+                <span id="quote-bar-label" class="quote-bar-label"></span>
+                <span id="quote-bar-text" class="quote-bar-text"></span>
+              </div>
+              <button id="quote-bar-clear" type="button" class="quote-bar-clear" title="取消引用" aria-label="取消引用">×</button>
+            </div>
             <div id="attachments" class="attachments" hidden></div>
+            <div id="voice-bar" class="voice-bar" hidden>
+              <span class="voice-rec-dot" aria-hidden="true"></span>
+              <strong id="voice-timer" class="voice-timer">0:00</strong>
+              <div id="voice-meter" class="voice-meter" aria-hidden="true">
+                <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+              </div>
+              <span id="voice-hint" class="voice-hint">正在实时流式识别，边说边出字…</span>
+              <div class="voice-acts">
+                <button id="voice-attach-btn" type="button" class="plan-act-btn">完成</button>
+                <button id="voice-send-btn" type="button" class="prism-btn sm">完成并发送</button>
+                <button id="voice-cancel-btn" type="button" class="plan-act-btn danger">取消</button>
+              </div>
+            </div>
+            <div id="voice-dl-bar" class="voice-dl-bar" hidden>
+              <div class="voice-dl-head">
+                <strong id="voice-dl-title">首次使用需下载本地流式语音模型（Paraformer 中英双语 INT8 · 约 226 MB）</strong>
+                <span id="voice-dl-pct" class="voice-dl-pct"></span>
+              </div>
+              <div class="quota-bar"><i id="voice-dl-fill" class="level-high"></i></div>
+              <div class="voice-dl-acts">
+                <span id="voice-dl-sub" class="voice-dl-sub">永久免费离线运行 · 纯 CPU 边说边出字 · 零 Token</span>
+                <button id="voice-dl-start" type="button" class="prism-btn sm">一键下载并开始</button>
+                <button id="voice-dl-cancel" type="button" class="plan-act-btn">关闭</button>
+              </div>
+            </div>
             <div id="active-cmd-bar" class="active-cmd-bar" hidden></div>
             <label class="sr-only" for="prompt">消息</label>
-            <textarea id="prompt" placeholder="给 Antigravity 发消息… 输入 / 调用原生指令，输入 @ 引用文件，Ctrl+V 粘贴图片" rows="2" maxlength="150000"></textarea>
+            <textarea id="prompt" placeholder="给 Antigravity 发消息… 输入 / 调用原生指令，输入 @ 引用文件，Ctrl+V 粘贴图片，点麦克风发语音" rows="2" maxlength="150000"></textarea>
             <div class="composer-footer">
-              <button id="add-context-btn" type="button" class="plus-btn" title="添加上下文（文件 / 目录 / 引用 / 动作 / 浏览器 / MCP）" aria-label="添加上下文">＋</button>
+              <button id="add-context-btn" type="button" class="plus-btn" title="添加上下文（文件 / 音频 / 目录 / 引用 / 动作 / MCP）" aria-label="添加上下文">＋</button>
               <div id="configuration" class="configuration" aria-label="会话选项"></div>
               <input id="image-upload" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
               <span id="turn-status"></span>
@@ -424,6 +455,9 @@
                 <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 1.8l5 2v4.3c0 3-2 5.2-5 6.2-3-1-5-3.2-5-6.2V3.8z"/><path d="M8 5.2v3M8 10.6h.01"/></svg>
                 <span id="perm-mode-label">Default</span>
                 <small>▾</small>
+              </button>
+              <button id="voice-btn" type="button" class="voice-btn" aria-label="语音转文字输入" title="语音转文字（点此录音自动转文字填入，零 Token；也支持 Win+H 系统听写）">
+                <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="5.5" y="2" width="5" height="8" rx="2.5"/><path d="M3.2 7.8a4.8 4.8 0 0 0 9.6 0M8 12.6V14.5M5.8 14.5h4.4"/></svg>
               </button>
               <button id="cancel" type="button" class="quiet danger" hidden>停止</button>
               <button id="send" class="primary send-btn" aria-label="发送消息" title="Enter 发送 · Shift + Enter 换行" disabled>
@@ -439,6 +473,26 @@
           </div>
         </div>
       </main>
+
+      <!-- Right-Side Preview Drawer (Images / HTML / SVG / PDF / Audio / Video / Markdown / Code) -->
+      <div id="preview-resizer" class="split-resizer" title="拖拽调整右侧预览宽度" hidden></div>
+      <aside id="preview-pane" class="preview-pane" aria-label="右侧预览面板" hidden>
+        <div class="preview-bar">
+          <span id="preview-kind-badge" class="file-kind-badge">FILE</span>
+          <strong id="preview-title">右侧预览</strong>
+          <div class="preview-acts">
+            <button id="preview-mode-btn" type="button" class="quiet icon-sm" hidden>源码</button>
+            <button id="preview-edit-btn" type="button" class="quiet icon-sm" hidden title="在代码工作台打开编辑">编辑</button>
+            <button id="preview-ext-btn" type="button" class="quiet icon-sm" hidden title="用系统默认程序打开">外部</button>
+            <button id="preview-reveal-btn" type="button" class="quiet icon-sm" hidden title="在资源管理器中定位">定位</button>
+            <button id="preview-close" type="button" class="quiet icon-sm wb-close-btn" title="收起右侧预览">×</button>
+          </div>
+        </div>
+        <div id="preview-meta" class="preview-meta" hidden></div>
+        <div id="preview-body" class="preview-body">
+          <div class="preview-empty">点击任意上传文件、图片、聊天文件链接，或 HTML / SVG / Markdown 代码块的「预览」按钮即可在此实时预览。</div>
+        </div>
+      </aside>
     </div>
   </div>
 
@@ -534,6 +588,39 @@
       <label>背景立绘不透明度 <input id="portrait-opacity" type="range" min="0" max="40" value="18"></label>
       <label>伴侣角色包 <select id="character-pack"><option value="builtin">内置默认角色</option></select></label>
       <label class="check"><input id="motion" type="checkbox" checked>流动虹彩与角色动效</label>
+      <label class="check"><input id="cursor-glow-enabled" type="checkbox" checked>鼠标高亮与虹彩跟随</label>
+      <label class="check"><input id="desktop-notify" type="checkbox" checked>任务完成 / 需确认电脑系统通知推送</label>
+      <div class="sound-setting-card">
+        <div class="sound-row">
+          <label class="check"><input id="sound-done" type="checkbox" checked>任务完成提示音</label>
+          <span id="sound-done-name" class="sound-name">内置 · 水晶和弦</span>
+          <div class="sound-row-acts">
+            <button id="test-sound-done" type="button" class="quiet icon-sm">试听</button>
+            <button id="pick-sound-done" type="button" class="quiet icon-sm">自定义</button>
+            <button id="reset-sound-done" type="button" class="quiet icon-sm" hidden>恢复</button>
+          </div>
+        </div>
+        <div class="sound-row">
+          <label class="check"><input id="sound-attention" type="checkbox" checked>需确认提示音</label>
+          <span id="sound-attention-name" class="sound-name">内置 · 双音轻铃</span>
+          <div class="sound-row-acts">
+            <button id="test-sound-attention" type="button" class="quiet icon-sm">试听</button>
+            <button id="pick-sound-attention" type="button" class="quiet icon-sm">自定义</button>
+            <button id="reset-sound-attention" type="button" class="quiet icon-sm" hidden>恢复</button>
+          </div>
+        </div>
+      </div>
+      <div class="sound-setting-card">
+        <div class="sound-row">
+          <strong>本地实时语音模型（纯本地离线 · 边说边出字）</strong>
+          <span id="stt-model-status" class="sound-name">检测中…</span>
+          <div class="sound-row-acts">
+            <button id="stt-model-download" type="button" class="quiet icon-sm">下载模型</button>
+            <button id="stt-model-delete" type="button" class="quiet icon-sm danger" hidden>删除模型</button>
+          </div>
+        </div>
+        <div id="stt-model-progress-wrap" class="quota-bar" hidden><i id="stt-model-progress-fill" class="level-high"></i></div>
+      </div>
       <label class="check"><input id="show-companion" type="checkbox" checked>显示桌面伴侣角色</label>
       <label>角色大小 <input id="size" type="range" min="55" max="125" value="100"></label>
       <div class="upload">
@@ -688,8 +775,9 @@
             </div>
             <div class="eco-btn-group">
               <button id="cli-recheck" type="button" class="quiet">重新检测</button>
+              <button id="cli-update-btn" type="button" class="quiet">强制更新 CLI</button>
               <button id="cli-install" type="button" class="quiet">一键安装 / 更新 CLI</button>
-              <button id="cli-login" type="button" class="primary">一键终端登录</button>
+              <button id="cli-login" type="button" class="primary">登录 / 粘贴授权码</button>
             </div>
           </div>
           <p class="eco-hint">Hachimi 永远不触碰或存储你的 Google 账号凭据；系统代理会自动适配当前电脑，也可在下方手动覆盖。</p>
@@ -720,5 +808,36 @@
       <p id="eco-status" class="eco-status" role="status"></p>
     </div>
   </dialog>
+
+  <!-- In-App Antigravity OAuth Login Dialog (supports pasting callback code) -->
+  <dialog id="cli-login-dialog" class="login-dialog" aria-labelledby="cli-login-title">
+    <div class="dialog-head">
+      <strong id="cli-login-title">登录 Antigravity 账号</strong>
+      <button id="cli-login-close" type="button" class="tb-icon-btn sm" aria-label="关闭">×</button>
+    </div>
+    <div class="dialog-body login-dialog-body">
+      <p class="eco-hint">1. 若未自动弹出浏览器授权页，可点击下方链接打开；<br>2. 在浏览器授权后复制页面显示的授权码（如 <code>4/0Abco...</code>），粘贴到下方输入框并提交。</p>
+      <div id="cli-login-url-row" class="login-url-row" hidden>
+        <button id="cli-login-open-url" type="button" class="plan-act-btn">↗ 打开浏览器授权页</button>
+        <span id="cli-login-url-preview" class="login-url-text"></span>
+      </div>
+      <form id="cli-login-form" class="login-code-row">
+        <input id="cli-login-code" type="text" autocomplete="off" placeholder="粘贴浏览器显示的授权码（如 4/0Abco...）">
+        <button id="cli-login-paste-btn" type="button" class="quiet">粘贴并提交</button>
+        <button id="cli-login-submit-btn" type="submit" class="primary">提交授权码</button>
+      </form>
+      <p id="cli-login-status" class="login-status">正在启动认证会话…</p>
+      <pre id="cli-login-log" class="login-log"></pre>
+      <div class="login-footer">
+        <button id="cli-login-restart" type="button" class="quiet">重新发起登录</button>
+        <button id="cli-login-external" type="button" class="quiet">改用外部终端登录</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="selection-bar" class="selection-bar" hidden>
+    <button id="selection-copy-btn" type="button" class="selection-bar-btn">复制</button>
+    <button id="selection-quote-btn" type="button" class="selection-bar-btn selection-bar-quote">引用所选</button>
+  </div>
 </body>
 </html>

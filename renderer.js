@@ -32,6 +32,13 @@ const defaults = {
   'portrait-style': 'desk',
   'character-pack': 'builtin',
   motion: true,
+  'cursor-glow': true,
+  'sound-done': true,
+  'sound-attention': true,
+  'desktop-notify': true,
+  'stt-url': '',
+  'stt-key': '',
+  'stt-model': '',
   'show-companion': true,
   size: 100,
   wallpaper: '',
@@ -156,29 +163,54 @@ const poses = {
   '执行中': 'thinking',
   '回复中': 'writing',
   '等待确认': 'asking',
-  '完成': 'happy'
+  '完成': 'happy',
+  '出错': 'error',
+  '警告': 'error'
 };
 for (const p of Object.values(poses)) {
   const preload = new Image();
   preload.src = 'assets/crosspet/' + p + '.webp';
 }
 let pose = 'idle';
+let activeTurnErrored = false;
+let lastTurnPayload = null;
+let cliLoginAutoReconnect = false;
 
 function classifySystemAlert(rawText) {
   const text = String(rawText || '').trim();
   if (!text) return null;
   const isQuota = /quota reached|rate limit|limit reached|upgrade your subscription|insufficient credits|resource_exhausted|\b429\b/i.test(text);
   const isWarnPrefix = /^\s*[⚠⚠️]/.test(text);
-  if (!isQuota && !isWarnPrefix) return null;
+  const isNetErr = /^(?:there was a network issue|error invoking remote method|acp 请求超时|connection refused|failed to fetch|request failed)/i.test(text);
+  if (!isQuota && !isWarnPrefix && !isNetErr) return null;
   const resetMatch = text.match(/resets?\s+in\s+([0-9dhms\s]+)/i);
   const resetHint = resetMatch ? `预计 ${resetMatch[1].trim()} 后重置` : '';
   return {
     kind: 'warn',
     isQuota,
+    isNetErr: isNetErr || /network issue|tls handshake|timeout|断连|连接/i.test(text),
     title: isQuota ? '模型额度已达上限' : '系统警告提示',
     resetHint,
     raw: text
   };
+}
+
+function appendNetDiagnosticButtons(acts) {
+  const retryBtn = document.createElement('button');
+  retryBtn.type = 'button';
+  retryBtn.className = 'plan-act-btn';
+  retryBtn.textContent = '↻ 重置连接并重试';
+  retryBtn.title = '重新读取当前系统代理并重启 ACP 连接，若上一条已发送则自动重试';
+  retryBtn.addEventListener('click', () => void resetAndRetryLastTurn());
+
+  const diagBtn = document.createElement('button');
+  diagBtn.type = 'button';
+  diagBtn.className = 'plan-act-btn';
+  diagBtn.textContent = '查看诊断日志';
+  diagBtn.title = '在右侧面板查看当前代理、ACP stderr 与服务端报错日志';
+  diagBtn.addEventListener('click', () => void openAcpDiagnosticsPreview());
+
+  acts.append(retryBtn, diagBtn);
 }
 
 function notice(error) {
@@ -188,9 +220,15 @@ function notice(error) {
   element.classList.remove('alert-warn');
   if (!raw) {
     element.hidden = true;
+    if (!busy && pose === 'error') {
+      activeTurnErrored = false;
+      characterState('待机');
+    }
     return;
   }
   const alert = classifySystemAlert(raw);
+  const needsNetDiag = Boolean(alert?.isNetErr) || /acp|network|timeout|超时|proxy|代理|connection/i.test(raw);
+  const isCliUpdateFail = /CLI 自动更新失败|4 倍用量/i.test(raw);
   element.hidden = false;
   if (!alert) {
     const inner = document.createElement('div');
@@ -198,14 +236,19 @@ function notice(error) {
     const body = document.createElement('div');
     body.className = 'notice-body notice-text';
     body.textContent = raw;
+    const acts = document.createElement('div');
+    acts.className = 'notice-acts';
+    if (needsNetDiag) appendNetDiagnosticButtons(acts);
     const close = document.createElement('button');
     close.type = 'button';
     close.className = 'tb-icon-btn sm';
     close.textContent = '×';
     close.title = '关闭提示';
     close.addEventListener('click', () => notice(''));
-    inner.append(body, close);
+    acts.append(close);
+    inner.append(body, acts);
     element.append(inner);
+    if (!busy) characterState('出错');
     return;
   }
 
@@ -233,6 +276,14 @@ function notice(error) {
 
   const acts = document.createElement('div');
   acts.className = 'notice-acts';
+  if (isCliUpdateFail) {
+    const updBtn = document.createElement('button');
+    updBtn.type = 'button';
+    updBtn.className = 'plan-act-btn';
+    updBtn.textContent = '↻ 重试更新';
+    updBtn.addEventListener('click', () => void triggerCliUpdate(true));
+    acts.append(updBtn);
+  }
   if (alert.isQuota) {
     const syncBtn = document.createElement('button');
     syncBtn.type = 'button';
@@ -241,6 +292,7 @@ function notice(error) {
     syncBtn.addEventListener('click', () => void refreshUsageStats(true));
     acts.append(syncBtn);
   }
+  if (needsNetDiag) appendNetDiagnosticButtons(acts);
   const close = document.createElement('button');
   close.type = 'button';
   close.className = 'tb-icon-btn sm';
@@ -251,6 +303,7 @@ function notice(error) {
 
   inner.append(ico, body, acts);
   element.append(inner);
+  if (!busy) characterState('出错');
 }
 
 function workstateKey(t = current) {
@@ -353,12 +406,19 @@ window.harness.winIsMaximized().then(applyWinMaximizedUI).catch(() => {});
 // Pause heavy GPU effects while dragging window edges so frameless resizing stays 60fps
 (() => {
   let resizeTimer = 0;
+  let lastW = window.innerWidth;
+  let lastH = window.innerHeight;
   window.addEventListener('resize', () => {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    if (w === lastW && h === lastH) return;
+    lastW = w;
+    lastH = h;
     document.body.classList.add('resizing');
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       document.body.classList.remove('resizing');
-    }, 160);
+    }, 120);
   }, { passive: true });
 })();
 
@@ -388,9 +448,111 @@ function toFileUrl(absPath) {
 }
 
 function copyText(text, statusHint = '') {
-  if (!text) return;
-  navigator.clipboard?.writeText(String(text)).catch(() => {});
+  const value = text == null ? '' : String(text);
+  if (!value) return false;
+  let ok = false;
+  try {
+    if (typeof window.harness?.copyText === 'function') {
+      void window.harness.copyText(value);
+      ok = true;
+    }
+  } catch {}
+  try {
+    navigator.clipboard?.writeText(value).catch(() => {});
+    ok = true;
+  } catch {}
   if (statusHint) editorStatus(statusHint);
+  return ok;
+}
+
+let activeQuote = null;
+
+function normalizeQuotePayload(src, role = 'agent') {
+  const raw = typeof src === 'string' ? src : src?.text;
+  const text = String(raw || '').trim();
+  if (!text) return null;
+  const normRole = (typeof src === 'object' && src?.role) || role;
+  const label = (typeof src === 'object' && src?.label) || (normRole === 'user' ? '我的消息' : 'Antigravity 回复');
+  return {
+    role: normRole === 'user' ? 'user' : 'agent',
+    label,
+    text: text.slice(0, 1200)
+  };
+}
+
+function renderQuoteBar() {
+  const bar = byId('quote-bar');
+  const labelEl = byId('quote-bar-label');
+  const textEl = byId('quote-bar-text');
+  if (!bar || !labelEl || !textEl) return;
+  if (!activeQuote || !activeQuote.text) {
+    bar.hidden = true;
+    labelEl.textContent = '';
+    textEl.textContent = '';
+    return;
+  }
+  labelEl.textContent = `引用 · ${activeQuote.label}`;
+  textEl.textContent = activeQuote.text.replace(/\s+/g, ' ');
+  bar.hidden = false;
+}
+
+function setComposerQuote(text, role = 'agent', { focus = true } = {}) {
+  const normalized = normalizeQuotePayload(text, role);
+  if (!normalized) return false;
+  activeQuote = normalized;
+  renderQuoteBar();
+  refresh();
+  if (focus) promptInput?.focus();
+  return true;
+}
+
+function clearComposerQuote() {
+  if (!activeQuote) return;
+  activeQuote = null;
+  renderQuoteBar();
+  refresh();
+}
+
+function hideSelectionBar() {
+  const bar = byId('selection-bar');
+  if (bar) bar.hidden = true;
+}
+
+function updateSelectionBar() {
+  const bar = byId('selection-bar');
+  if (!bar) return;
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed) {
+    bar.hidden = true;
+    return;
+  }
+  const text = sel.toString().trim();
+  if (!text) {
+    bar.hidden = true;
+    return;
+  }
+  const anchorEl = sel.anchorNode?.nodeType === 1 ? sel.anchorNode : sel.anchorNode?.parentElement;
+  if (!anchorEl || anchorEl.closest('input, textarea, .composer, .selection-bar')) {
+    bar.hidden = true;
+    return;
+  }
+  if (!anchorEl.closest('.messages, #preview-body, #terminal-output')) {
+    bar.hidden = true;
+    return;
+  }
+  const range = sel.rangeCount ? sel.getRangeAt(0) : null;
+  const rect = range?.getBoundingClientRect();
+  if (!rect || (!rect.width && !rect.height)) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const bw = bar.offsetWidth || 136;
+  const bh = bar.offsetHeight || 32;
+  const top = rect.top > bh + 16 ? rect.top - bh - 8 : Math.min(window.innerHeight - bh - 12, rect.bottom + 8);
+  const left = Math.max(12, Math.min(window.innerWidth - bw - 12, rect.left + rect.width / 2 - bw / 2));
+  bar.style.top = `${Math.round(top)}px`;
+  bar.style.left = `${Math.round(left)}px`;
 }
 
 function openContextMenu(x, y, items) {
@@ -510,6 +672,112 @@ window.onMarkdownQuestionSubmit = (answerText, { sendNow = true } = {}) => {
 };
 
 // ============================================================
+// Dual Customizable Sounds (Done / Attention) + Desktop Notifications
+// ============================================================
+let chimeAudioCtx = null;
+const lastChimeByKind = { done: 0, attention: 0 };
+const customSounds = { done: null, attention: null };
+
+function updateSoundSettingLabels() {
+  const doneEl = byId('sound-done-name');
+  const attEl = byId('sound-attention-name');
+  const doneReset = byId('reset-sound-done');
+  const attReset = byId('reset-sound-attention');
+  if (doneEl) doneEl.textContent = customSounds.done?.name ? `自定义 · ${customSounds.done.name}` : '内置 · 水晶和弦';
+  if (attEl) attEl.textContent = customSounds.attention?.name ? `自定义 · ${customSounds.attention.name}` : '内置 · 双音轻铃';
+  if (doneReset) doneReset.hidden = !customSounds.done;
+  if (attReset) attReset.hidden = !customSounds.attention;
+}
+
+async function loadCustomSounds() {
+  try {
+    const all = await window.harness.getCustomSounds();
+    customSounds.done = all?.done || null;
+    customSounds.attention = all?.attention || null;
+  } catch {}
+  updateSoundSettingLabels();
+}
+
+function playNotificationSound(kind = 'done', { force = false } = {}) {
+  const slot = kind === 'attention' ? 'attention' : 'done';
+  const enabledKey = slot === 'attention' ? 'sound-attention' : 'sound-done';
+  if (!force && (isSmokeMode || appearance[enabledKey] === false)) return;
+  const nowMs = Date.now();
+  if (!force && nowMs - (lastChimeByKind[slot] || 0) < 900) return;
+  lastChimeByKind[slot] = nowMs;
+
+  if (customSounds[slot]?.dataUrl) {
+    try {
+      const audio = new Audio(customSounds[slot].dataUrl);
+      audio.volume = 0.85;
+      audio.play().catch(() => {});
+      return;
+    } catch {}
+  }
+
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!chimeAudioCtx || chimeAudioCtx.state === 'closed') chimeAudioCtx = new AudioCtx();
+    if (chimeAudioCtx.state === 'suspended') void chimeAudioCtx.resume();
+    const ctx = chimeAudioCtx;
+    const t0 = ctx.currentTime + 0.015;
+    const notes = slot === 'attention'
+      ? [{ f: 880, start: 0, dur: 0.24, vol: 0.095 }, { f: 1174.66, start: 0.11, dur: 0.34, vol: 0.105 }]
+      : [
+          { f: 783.99, start: 0, dur: 0.22, vol: 0.085 },
+          { f: 1046.5, start: 0.085, dur: 0.26, vol: 0.095 },
+          { f: 1318.51, start: 0.17, dur: 0.42, vol: 0.105 }
+        ];
+    for (const n of notes) {
+      const osc = ctx.createOscillator();
+      const harmonic = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(n.f, t0 + n.start);
+      harmonic.type = 'triangle';
+      harmonic.frequency.setValueAtTime(n.f * 2, t0 + n.start);
+      const harmGain = ctx.createGain();
+      harmGain.gain.setValueAtTime(0.16, t0 + n.start);
+
+      gain.gain.setValueAtTime(0.0001, t0 + n.start);
+      gain.gain.linearRampToValueAtTime(n.vol, t0 + n.start + 0.014);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + n.start + n.dur);
+
+      osc.connect(gain);
+      harmonic.connect(harmGain);
+      harmGain.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0 + n.start);
+      harmonic.start(t0 + n.start);
+      osc.stop(t0 + n.start + n.dur + 0.03);
+      harmonic.stop(t0 + n.start + n.dur + 0.03);
+    }
+  } catch {}
+}
+
+function sendDesktopNotification({ title = 'Hachimi', body = '', sessionId = null, force = false } = {}) {
+  if (isSmokeMode || appearance['desktop-notify'] === false) return;
+  if (!force && document.hasFocus() && (!sessionId || sessionId === current?.session)) return;
+  window.harness.notify({ title, body, sessionId }).catch(() => {});
+}
+
+window.harness.subscribeNotifyClick(({ sessionId }) => {
+  if (!sessionId) return;
+  const target = threads.find((t) => t.session === sessionId || t.id === sessionId)
+    || remoteSessions.find((r) => r.sessionId === sessionId);
+  if (target) {
+    if (target.sessionId && !target.id) {
+      void openRemoteSession({ id: target.sessionId, session: target.sessionId, title: target.title, directory: target.directory, remote: true, turns: [] });
+    } else if (target.remote) {
+      void openRemoteSession(target);
+    } else {
+      void openThread(target).catch(notice);
+    }
+  }
+});
+
+// ============================================================
 // Appearance & Companion
 // ============================================================
 function applyAppearance() {
@@ -532,6 +800,12 @@ function applyAppearance() {
 
   root.style.setProperty('--character-size', appearance.size / 100);
   document.body.classList.toggle('still', !appearance.motion);
+  const glowOff = appearance['cursor-glow'] === false;
+  document.body.classList.toggle('no-cursor-glow', glowOff);
+  if (glowOff) {
+    document.body.classList.remove('cursor-active');
+    for (const el of document.querySelectorAll('.glass-lit')) el.classList.remove('glass-lit');
+  }
   document.body.classList.toggle('no-companion', !appearance['show-companion']);
   byId('companion').hidden = !appearance['show-companion'];
 
@@ -549,7 +823,12 @@ function updateCharacter() {
   let source = appearance.character;
   if (!source && appearance['character-pack'] && appearance['character-pack'] !== 'builtin') {
     const pack = ecosystem.characterPacks.find((p) => p.id === appearance['character-pack']);
-    if (pack) source = pack.poses[activePose] || pack.poses.idle || Object.values(pack.poses)[0];
+    if (pack) {
+      source = pack.poses[activePose]
+        || (activePose === 'error' ? pack.poses.asking : null)
+        || pack.poses.idle
+        || Object.values(pack.poses)[0];
+    }
   }
   if (!source) source = 'assets/crosspet/' + activePose + '.webp';
   if (character.getAttribute('src') !== source) character.src = source;
@@ -592,11 +871,16 @@ async function imageData(file) {
 }
 
 function syncAppearanceInputs() {
-  for (const key of ['intensity', 'hue', 'opacity', 'portrait-opacity', 'motion', 'show-companion', 'size']) {
+  for (const key of ['intensity', 'hue', 'opacity', 'portrait-opacity', 'motion', 'sound-done', 'sound-attention', 'desktop-notify', 'show-companion', 'size']) {
     const input = byId(key);
-    if (input.type === 'checkbox') input.checked = Boolean(appearance[key]);
+    if (!input) continue;
+    if (input.type === 'checkbox') input.checked = appearance[key] !== false;
     else input.value = appearance[key];
   }
+  const glowInput = byId('cursor-glow-enabled');
+  if (glowInput) glowInput.checked = appearance['cursor-glow'] !== false;
+  updateSoundSettingLabels();
+  void refreshLocalVoiceModelUI();
   const portraitStyle = byId('portrait-style');
   portraitStyle.value =
     appearance['portrait-style'] === 'none' || Object.hasOwn(portraits, appearance['portrait-style'])
@@ -613,13 +897,51 @@ function applyPreset(name) {
   saveAppearance();
 }
 
-for (const key of ['intensity', 'hue', 'opacity', 'portrait-opacity', 'motion', 'show-companion', 'size']) {
+for (const key of ['intensity', 'hue', 'opacity', 'portrait-opacity', 'motion', 'sound-done', 'sound-attention', 'desktop-notify', 'show-companion', 'size']) {
   const input = byId(key);
+  if (!input) continue;
   input.addEventListener('input', () => {
     appearance[key] = input.type === 'checkbox' ? input.checked : Number(input.value);
     saveAppearance();
   });
 }
+for (const sttKey of ['stt-url', 'stt-key', 'stt-model']) {
+  const el = byId(sttKey);
+  el?.addEventListener('change', () => {
+    appearance[sttKey] = el.value.trim();
+    saveAppearance();
+  });
+}
+byId('cursor-glow-enabled').addEventListener('input', (e) => {
+  appearance['cursor-glow'] = Boolean(e.target.checked);
+  saveAppearance();
+});
+byId('test-sound-done').addEventListener('click', () => playNotificationSound('done', { force: true }));
+byId('test-sound-attention').addEventListener('click', () => playNotificationSound('attention', { force: true }));
+byId('pick-sound-done').addEventListener('click', async () => {
+  try {
+    const picked = await window.harness.pickCustomSound('done');
+    if (picked) { customSounds.done = picked; updateSoundSettingLabels(); playNotificationSound('done', { force: true }); }
+  } catch (err) { byId('appearance-error').textContent = err.message; }
+});
+byId('pick-sound-attention').addEventListener('click', async () => {
+  try {
+    const picked = await window.harness.pickCustomSound('attention');
+    if (picked) { customSounds.attention = picked; updateSoundSettingLabels(); playNotificationSound('attention', { force: true }); }
+  } catch (err) { byId('appearance-error').textContent = err.message; }
+});
+byId('reset-sound-done').addEventListener('click', async () => {
+  await window.harness.clearCustomSound('done').catch(() => {});
+  customSounds.done = null;
+  updateSoundSettingLabels();
+  playNotificationSound('done', { force: true });
+});
+byId('reset-sound-attention').addEventListener('click', async () => {
+  await window.harness.clearCustomSound('attention').catch(() => {});
+  customSounds.attention = null;
+  updateSoundSettingLabels();
+  playNotificationSound('attention', { force: true });
+});
 
 for (const key of ['wallpaper', 'character']) {
   const input = byId(key + '-file');
@@ -725,6 +1047,274 @@ resizer.addEventListener('mousedown', (event) => {
 });
 
 // ============================================================
+// ============================================================
+// Right-Side Preview Drawer (Images / HTML / SVG / PDF / Video / Audio / MD / Code)
+// ============================================================
+const previewPaneEl = byId('preview-pane');
+const previewResizerEl = byId('preview-resizer');
+let currentPreview = null; // { kind, name, fsPath?, relative?, text?, dataUrl?, size?, mtime?, lang?, showSource? }
+
+function formatBytes(n) {
+  const num = Number(n || 0);
+  if (!num) return '';
+  if (num < 1024) return `${num} B`;
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+  return `${(num / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function fileKindInfo(kind = 'file', ext = '') {
+  const cleanExt = String(ext || '').replace(/^\./, '').toUpperCase();
+  const labels = {
+    image: cleanExt || 'IMG',
+    pdf: 'PDF',
+    video: cleanExt || 'VID',
+    audio: cleanExt || 'AUD',
+    html: 'HTML',
+    svg: 'SVG',
+    markdown: 'MD',
+    code: cleanExt || 'CODE',
+    office: cleanExt || 'DOC',
+    archive: cleanExt || 'ZIP',
+    design: cleanExt || '3D',
+    dir: 'DIR',
+    binary: cleanExt || 'BIN',
+    file: cleanExt || 'FILE'
+  };
+  return { badge: labels[kind] || cleanExt || 'FILE', cls: `kind-${kind || 'file'}` };
+}
+
+function togglePreviewPane(open) {
+  const next = typeof open === 'boolean' ? open : previewPaneEl.hidden;
+  previewPaneEl.hidden = !next;
+  previewResizerEl.hidden = !next;
+  document.body.classList.toggle('preview-open', next);
+  byId('preview-toggle')?.setAttribute('aria-pressed', String(next));
+}
+
+function renderPreviewPayload(item) {
+  currentPreview = item;
+  togglePreviewPane(true);
+  const badge = byId('preview-kind-badge');
+  const info = fileKindInfo(item.kind, item.ext);
+  badge.textContent = info.badge;
+  badge.className = 'file-kind-badge ' + info.cls;
+  byId('preview-title').textContent = item.name || '预览';
+  byId('preview-title').title = item.fsPath || item.name || '';
+
+  const canToggleSource = ['html', 'svg', 'markdown'].includes(item.kind) && typeof item.text === 'string';
+  const modeBtn = byId('preview-mode-btn');
+  modeBtn.hidden = !canToggleSource;
+  modeBtn.textContent = item.showSource ? '渲染预览' : '源码';
+  byId('preview-edit-btn').hidden = !item.relative;
+  byId('preview-ext-btn').hidden = !item.fsPath;
+  byId('preview-reveal-btn').hidden = !item.fsPath;
+
+  const metaParts = [];
+  if (item.fsPath) metaParts.push(item.fsPath);
+  if (item.size) metaParts.push(formatBytes(item.size));
+  const metaEl = byId('preview-meta');
+  metaEl.textContent = metaParts.join(' · ');
+  metaEl.hidden = !metaParts.length;
+
+  const body = byId('preview-body');
+  body.replaceChildren();
+
+  if (item.showSource && typeof item.text === 'string') {
+    const pre = document.createElement('pre');
+    pre.className = 'preview-code';
+    pre.textContent = item.text;
+    body.append(pre);
+    return;
+  }
+
+  if (item.kind === 'image' && item.dataUrl) {
+    const wrap = document.createElement('div');
+    wrap.className = 'preview-img-wrap';
+    const img = document.createElement('img');
+    img.className = 'preview-img';
+    img.src = item.dataUrl;
+    img.alt = item.name || '预览图片';
+    img.title = '点击切换自适应 / 原始尺寸';
+    img.addEventListener('click', () => img.classList.toggle('actual'));
+    wrap.append(img);
+    body.append(wrap);
+    return;
+  }
+
+  if (item.kind === 'video' && item.dataUrl) {
+    const wrap = document.createElement('div');
+    wrap.className = 'preview-media-wrap';
+    const vid = document.createElement('video');
+    vid.controls = true;
+    vid.src = item.dataUrl;
+    wrap.append(vid);
+    body.append(wrap);
+    return;
+  }
+
+  if (item.kind === 'audio' && item.dataUrl) {
+    const wrap = document.createElement('div');
+    wrap.className = 'preview-media-wrap';
+    const aud = document.createElement('audio');
+    aud.controls = true;
+    aud.src = item.dataUrl;
+    wrap.append(aud);
+    body.append(wrap);
+    return;
+  }
+
+  if (item.kind === 'pdf' && item.dataUrl) {
+    const iframe = document.createElement('iframe');
+    iframe.className = 'preview-iframe';
+    iframe.src = item.dataUrl;
+    iframe.title = item.name || 'PDF 预览';
+    body.append(iframe);
+    return;
+  }
+
+  if ((item.kind === 'html' || item.kind === 'svg') && typeof item.text === 'string') {
+    const iframe = document.createElement('iframe');
+    iframe.className = 'preview-iframe' + (item.kind === 'svg' ? ' svg-frame' : '');
+    iframe.setAttribute('sandbox', 'allow-scripts');
+    iframe.title = item.name || '实时预览';
+    iframe.srcdoc = item.kind === 'svg'
+      ? `<!doctype html><html><body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#100e1c;">${item.text}</body></html>`
+      : item.text;
+    body.append(iframe);
+    return;
+  }
+
+  if (item.kind === 'markdown' && typeof item.text === 'string') {
+    const wrap = document.createElement('div');
+    wrap.className = 'preview-md message agent';
+    window.renderMarkdown(wrap, item.text);
+    body.append(wrap);
+    return;
+  }
+
+  if (item.kind === 'code' && typeof item.text === 'string') {
+    const pre = document.createElement('pre');
+    pre.className = 'preview-code';
+    pre.textContent = item.text;
+    body.append(pre);
+    return;
+  }
+
+  if (item.kind === 'dir' && Array.isArray(item.items)) {
+    const list = document.createElement('div');
+    list.className = 'preview-dir-list';
+    for (const entry of item.items) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'preview-dir-row';
+      btn.textContent = (entry.isDir ? '📁 ' : '📄 ') + entry.name;
+      btn.addEventListener('click', () => {
+        const sep = item.fsPath.includes('\\') ? '\\' : '/';
+        void openPreviewForFile(item.fsPath.replace(/[\\/]+$/, '') + sep + entry.name);
+      });
+      list.append(btn);
+    }
+    body.append(list);
+    return;
+  }
+
+  // Binary / Office / 3D / Archive info card
+  const card = document.createElement('div');
+  card.className = 'preview-binary-card';
+  const bigBadge = document.createElement('span');
+  bigBadge.className = 'file-kind-badge ' + info.cls;
+  bigBadge.textContent = info.badge;
+  const strong = document.createElement('strong');
+  strong.textContent = item.name || '文件';
+  const desc = document.createElement('p');
+  desc.textContent = item.note || `${formatBytes(item.size)} · 此格式暂不支持内嵌渲染，可一键用系统默认程序打开`;
+  card.append(bigBadge, strong, desc);
+  if (item.fsPath) {
+    const acts = document.createElement('div');
+    acts.className = 'preview-binary-acts';
+    const extBtn = document.createElement('button');
+    extBtn.type = 'button';
+    extBtn.className = 'prism-btn sm';
+    extBtn.textContent = '系统默认程序打开';
+    extBtn.addEventListener('click', () => window.harness.openPath(item.fsPath).catch(notice));
+    const revBtn = document.createElement('button');
+    revBtn.type = 'button';
+    revBtn.className = 'quiet sm';
+    revBtn.textContent = '资源管理器定位';
+    revBtn.addEventListener('click', () => window.harness.revealPath(item.fsPath).catch(notice));
+    acts.append(extBtn, revBtn);
+    card.append(acts);
+  }
+  body.append(card);
+}
+
+async function openPreviewForFile(rawPath) {
+  try {
+    const data = await window.harness.previewFile(rawPath);
+    renderPreviewPayload({ ...data, showSource: false });
+  } catch (err) {
+    notice(err);
+  }
+}
+
+function openPreviewForAttachment(att) {
+  if (!att) return;
+  if (att.filePath) {
+    void openPreviewForFile(att.filePath);
+    return;
+  }
+  if (att.type === 'image' && att.previewUrl) {
+    renderPreviewPayload({ kind: 'image', name: att.label || '图片', dataUrl: att.previewUrl, size: att.size || 0 });
+    return;
+  }
+  if (att.type === 'text' && att.content) {
+    renderPreviewPayload({ kind: 'code', name: att.label || '文本附件', text: att.content, size: att.content.length });
+  }
+}
+
+window.onMarkdownCodePreview = (lang, codeText) => {
+  const lower = String(lang || '').toLowerCase();
+  const kind = lower === 'svg' ? 'svg' : (lower === 'md' || lower === 'markdown') ? 'markdown' : 'html';
+  renderPreviewPayload({ kind, name: `代码片段预览 (${lower.toUpperCase()})`, text: codeText, showSource: false });
+};
+
+byId('preview-toggle').addEventListener('click', () => togglePreviewPane());
+byId('preview-close').addEventListener('click', () => togglePreviewPane(false));
+byId('preview-mode-btn').addEventListener('click', () => {
+  if (!currentPreview) return;
+  renderPreviewPayload({ ...currentPreview, showSource: !currentPreview.showSource });
+});
+byId('preview-edit-btn').addEventListener('click', () => {
+  if (!currentPreview?.relative) return;
+  toggleWorkbench(true);
+  void openFile(currentPreview.relative);
+});
+byId('preview-ext-btn').addEventListener('click', () => {
+  if (currentPreview?.fsPath) window.harness.openPath(currentPreview.fsPath).catch(notice);
+});
+byId('preview-reveal-btn').addEventListener('click', () => {
+  if (currentPreview?.fsPath) window.harness.revealPath(currentPreview.fsPath).catch(notice);
+});
+
+// Drag-resize right preview drawer
+previewResizerEl.addEventListener('mousedown', (e) => {
+  e.preventDefault();
+  const startX = e.clientX;
+  const startW = previewPaneEl.getBoundingClientRect().width;
+  previewResizerEl.classList.add('dragging');
+  const onMove = (ev) => {
+    const next = Math.max(280, Math.min(window.innerWidth - 400, startW - (ev.clientX - startX)));
+    document.documentElement.style.setProperty('--preview-width', next + 'px');
+  };
+  const onUp = () => {
+    previewResizerEl.classList.remove('dragging');
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+  };
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+});
+
 // Code Workbench (Multi-tab, Line Numbers, Colored Diff, Search)
 // ============================================================
 function editorStatus(message = '') { byId('editor-status').textContent = message; }
@@ -995,6 +1585,7 @@ async function renderTree(parent, relative, revision) {
           e.stopPropagation();
           const abs = joinWorkspacePath(child);
           openContextMenu(e.clientX, e.clientY, [
+            { label: '在右侧预览', action: () => openPreviewForFile(abs) },
             { label: '在工作台打开', action: () => openFile(child) },
             { label: '用系统默认程序打开', action: () => window.harness.openPath(abs) },
             { label: '在资源管理器中定位', action: () => window.harness.revealPath(abs) },
@@ -1396,18 +1987,37 @@ function renderAttachments() {
   attachmentsEl.hidden = !attachments.length;
   for (const att of attachments) {
     const chip = document.createElement('span');
-    chip.className = 'attachment-chip';
+    const kind = att.kind || (att.type === 'image' ? 'image' : att.type === 'audio' ? 'audio' : 'code');
+    chip.className = 'attachment-chip clickable-file' + (kind === 'audio' ? ' audio-chip' : '');
+    chip.title = '点击在右侧预览';
     if (att.type === 'image' && att.previewUrl) {
       const img = document.createElement('img');
       img.src = att.previewUrl;
       img.alt = att.label;
       chip.append(img);
+    } else {
+      const badge = document.createElement('span');
+      const info = fileKindInfo(kind, att.ext);
+      badge.className = 'file-kind-badge ' + info.cls;
+      badge.textContent = info.badge;
+      chip.append(badge);
     }
-    chip.append(document.createTextNode(att.label));
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = att.label;
+    chip.append(nameSpan);
+    if (att.size) {
+      const sizeEl = document.createElement('span');
+      sizeEl.className = 'att-meta';
+      sizeEl.textContent = formatBytes(att.size);
+      chip.append(sizeEl);
+    }
+    chip.addEventListener('click', () => openPreviewForAttachment(att));
     const rm = document.createElement('button');
     rm.type = 'button';
     rm.textContent = '×';
-    rm.addEventListener('click', () => {
+    rm.title = '移除附件';
+    rm.addEventListener('click', (e) => {
+      e.stopPropagation();
       const idx = attachments.indexOf(att);
       if (idx >= 0) attachments.splice(idx, 1);
       renderAttachments();
@@ -1418,6 +2028,306 @@ function renderAttachments() {
   }
   refresh();
 }
+
+// ============================================================
+// Voice Recorder (16kHz mono WAV + live level meter + playable bubble)
+// ============================================================
+let voiceState = null;
+let voiceModelDownloading = false;
+
+function fmtVoiceDur(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function encodeWav16k(chunks, inputRate) {
+  let totalLen = 0;
+  for (const c of chunks) totalLen += c.length;
+  const merged = new Float32Array(totalLen);
+  let off = 0;
+  for (const c of chunks) { merged.set(c, off); off += c.length; }
+
+  const targetRate = 16000;
+  const ratio = inputRate / targetRate;
+  const outLen = Math.max(1, Math.round(totalLen / ratio));
+  const pcm = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const idx = Math.min(totalLen - 1, Math.floor(i * ratio));
+    const sample = Math.max(-1, Math.min(1, merged[idx] || 0));
+    pcm[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+  }
+
+  const buf = new ArrayBuffer(44 + pcm.length * 2);
+  const view = new DataView(buf);
+  const writeStr = (pos, str) => { for (let i = 0; i < str.length; i++) view.setUint8(pos + i, str.charCodeAt(i)); };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + pcm.length * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, pcm.length * 2, true);
+  let p = 44;
+  for (let i = 0; i < pcm.length; i++, p += 2) view.setInt16(p, pcm[i], true);
+  return new Uint8Array(buf);
+}
+
+async function refreshLocalVoiceModelUI() {
+  try {
+    const st = await window.harness.voiceStatus();
+    const statusEl = byId('stt-model-status');
+    const dlBtn = byId('stt-model-download');
+    const delBtn = byId('stt-model-delete');
+    if (statusEl) {
+      if (!st.available) statusEl.textContent = '引擎未就绪';
+      else if (st.downloading) statusEl.textContent = '下载中…';
+      else if (st.modelReady) statusEl.textContent = `已就绪 · ${formatBytes(st.modelSizeBytes) || '226 MB'}`;
+      else statusEl.textContent = '未下载 · 约 226 MB';
+    }
+    if (dlBtn) {
+      dlBtn.hidden = Boolean(st.modelReady);
+      dlBtn.disabled = Boolean(st.downloading || !st.available);
+      dlBtn.textContent = st.downloading ? '下载中…' : '下载模型';
+    }
+    if (delBtn) delBtn.hidden = !st.modelReady;
+    return st;
+  } catch {
+    return null;
+  }
+}
+
+window.harness.subscribeVoiceDownload((p) => {
+  const pct = Math.max(0, Math.min(100, Number(p?.percent) || 0));
+  const label = p?.file === '完成'
+    ? '100% · 模型已就绪'
+    : `${pct}% · ${p?.file || ''} (${formatBytes(p?.receivedBytes)} / ${formatBytes(p?.totalBytes)})`;
+  const dlPct = byId('voice-dl-pct');
+  const dlFill = byId('voice-dl-fill');
+  const dlSub = byId('voice-dl-sub');
+  if (dlPct) dlPct.textContent = `${pct}%`;
+  if (dlFill) dlFill.style.width = `${pct}%`;
+  if (dlSub) dlSub.textContent = label;
+  const setWrap = byId('stt-model-progress-wrap');
+  const setFill = byId('stt-model-progress-fill');
+  const setStatus = byId('stt-model-status');
+  if (setWrap) setWrap.hidden = pct >= 100;
+  if (setFill) setFill.style.width = `${pct}%`;
+  if (setStatus && pct < 100) setStatus.textContent = `下载中 ${pct}%`;
+});
+
+async function runVoiceModelDownload(autoStartAfter = false) {
+  if (voiceModelDownloading) return;
+  voiceModelDownloading = true;
+  const startBtn = byId('voice-dl-start');
+  const cancelBtn = byId('voice-dl-cancel');
+  if (startBtn) { startBtn.disabled = true; startBtn.textContent = '下载中…'; }
+  if (cancelBtn) cancelBtn.textContent = '取消下载';
+  byId('stt-model-progress-wrap').hidden = false;
+  try {
+    await window.harness.voiceDownloadModel();
+    byId('voice-dl-bar').hidden = true;
+    await refreshLocalVoiceModelUI();
+    if (autoStartAfter) void startVoiceRecording();
+  } catch (err) {
+    notice(err);
+    await refreshLocalVoiceModelUI();
+  } finally {
+    voiceModelDownloading = false;
+    if (startBtn) { startBtn.disabled = false; startBtn.textContent = '一键下载并开始'; }
+    if (cancelBtn) cancelBtn.textContent = '关闭';
+    byId('stt-model-progress-wrap').hidden = true;
+  }
+}
+
+byId('voice-dl-start').addEventListener('click', () => void runVoiceModelDownload(true));
+byId('voice-dl-cancel').addEventListener('click', () => {
+  if (voiceModelDownloading) void window.harness.voiceCancelDownload();
+  byId('voice-dl-bar').hidden = true;
+});
+byId('stt-model-download').addEventListener('click', () => void runVoiceModelDownload(false));
+byId('stt-model-delete').addEventListener('click', async () => {
+  await window.harness.voiceDeleteModel().catch(notice);
+  await refreshLocalVoiceModelUI();
+});
+
+function composeVoicePrompt(baseText, spoken) {
+  const base = String(baseText || '');
+  const s = String(spoken || '').trim();
+  if (!s) return base;
+  if (!base.trim()) return s;
+  return `${base.trimEnd()} ${s}`;
+}
+
+async function startVoiceRecording() {
+  if (voiceState) return;
+  if (!navigator.mediaDevices?.getUserMedia) {
+    notice('当前环境不支持麦克风访问。');
+    return;
+  }
+  const stInfo = await refreshLocalVoiceModelUI();
+  if (!stInfo?.available) {
+    notice(`本地实时语音引擎未就绪：${stInfo?.loadError || 'sherpa-onnx-node 加载失败'}`);
+    return;
+  }
+  if (!stInfo.modelReady) {
+    byId('voice-dl-bar').hidden = false;
+    return;
+  }
+
+  byId('turn-status').textContent = '正在加载本地流式语音模型…';
+  try {
+    await window.harness.voiceStreamStart();
+  } catch (err) {
+    byId('turn-status').textContent = '';
+    notice(err);
+    return;
+  }
+  byId('turn-status').textContent = '';
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  } catch (err) {
+    void window.harness.voiceStreamCancel();
+    notice(`无法访问麦克风（${err?.message || '权限被拒绝或未检测到麦克风'}）。`);
+    return;
+  }
+
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AudioCtx();
+  const source = ctx.createMediaStreamSource(stream);
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 64;
+  const processor = ctx.createScriptProcessor(4096, 1, 1);
+  const baseText = promptInput.value;
+  let pendingChunks = [];
+  let pumping = false;
+
+  const pumpChunks = async () => {
+    if (pumping || !voiceState || !pendingChunks.length) return;
+    pumping = true;
+    try {
+      while (voiceState && pendingChunks.length) {
+        const batch = pendingChunks;
+        pendingChunks = [];
+        let total = 0;
+        for (const c of batch) total += c.length;
+        const merged = new Float32Array(total);
+        let off = 0;
+        for (const c of batch) { merged.set(c, off); off += c.length; }
+        const res = await window.harness.voiceStreamChunk(merged, ctx.sampleRate || 48000);
+        if (voiceState && res && typeof res.text === 'string') {
+          voiceState.lastText = res.text;
+          promptInput.value = composeVoicePrompt(baseText, res.text);
+          autoGrowPrompt();
+          refresh();
+          const hintEl = byId('voice-hint');
+          if (hintEl) hintEl.textContent = res.text ? '正在实时流式识别…' : '请开始说话，边说边出字…';
+        }
+      }
+    } catch (err) {
+      notice(err);
+    } finally {
+      pumping = false;
+    }
+  };
+
+  processor.onaudioprocess = (ev) => {
+    if (!voiceState) return;
+    pendingChunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+    void pumpChunks();
+  };
+  source.connect(analyser);
+  source.connect(processor);
+  processor.connect(ctx.destination);
+
+  const startedAt = Date.now();
+  const bars = [...byId('voice-meter').querySelectorAll('i')];
+  const freqData = new Uint8Array(analyser.frequencyBinCount);
+  const timerId = setInterval(() => {
+    const sec = (Date.now() - startedAt) / 1000;
+    byId('voice-timer').textContent = fmtVoiceDur(sec);
+    if (sec >= 300) void finishVoiceRecording(false);
+  }, 250);
+
+  let rafId = 0;
+  const tickMeter = () => {
+    if (!voiceState) return;
+    analyser.getByteFrequencyData(freqData);
+    bars.forEach((bar, idx) => {
+      const v = freqData[(idx * 2) % freqData.length] || 0;
+      bar.style.height = Math.max(4, Math.round((v / 255) * 20)) + 'px';
+    });
+    rafId = requestAnimationFrame(tickMeter);
+  };
+
+  voiceState = { stream, ctx, source, processor, baseText, lastText: '', startedAt, timerId, stopRaf: () => cancelAnimationFrame(rafId) };
+  byId('voice-timer').textContent = '0:00';
+  byId('voice-hint').textContent = '请开始说话，边说边出字…';
+  byId('voice-dl-bar').hidden = true;
+  byId('voice-bar').hidden = false;
+  byId('voice-btn').classList.add('recording');
+  byId('composer').classList.add('is-recording');
+  tickMeter();
+}
+
+function cleanupVoiceRecording() {
+  if (!voiceState) return null;
+  const st = voiceState;
+  voiceState = null;
+  clearInterval(st.timerId);
+  st.stopRaf?.();
+  try { st.processor.disconnect(); } catch {}
+  try { st.source.disconnect(); } catch {}
+  try { st.ctx.close(); } catch {}
+  for (const track of st.stream.getTracks()) { try { track.stop(); } catch {} }
+  byId('voice-bar').hidden = true;
+  byId('voice-btn').classList.remove('recording');
+  byId('composer').classList.remove('is-recording');
+  return st;
+}
+
+async function finishVoiceRecording(sendImmediately = false) {
+  const st = cleanupVoiceRecording();
+  if (!st) return;
+  try {
+    const res = await window.harness.voiceStreamFinish();
+    const finalText = String(res?.text || st.lastText || '').trim();
+    promptInput.value = composeVoicePrompt(st.baseText, finalText);
+    autoGrowPrompt();
+    refresh();
+    if (sendImmediately && promptInput.value.trim()) {
+      await send();
+    } else {
+      promptInput.focus();
+    }
+  } catch (err) {
+    notice(err);
+  }
+}
+
+async function cancelVoiceRecording() {
+  const st = cleanupVoiceRecording();
+  if (!st) return;
+  await window.harness.voiceStreamCancel().catch(() => {});
+  promptInput.value = st.baseText;
+  autoGrowPrompt();
+  refresh();
+}
+
+byId('voice-btn').addEventListener('click', () => {
+  if (voiceState) void finishVoiceRecording(false);
+  else void startVoiceRecording();
+});
+byId('voice-attach-btn').addEventListener('click', () => void finishVoiceRecording(false));
+byId('voice-send-btn').addEventListener('click', () => void finishVoiceRecording(true));
+byId('voice-cancel-btn').addEventListener('click', () => void cancelVoiceRecording());
 
 function addTextAttachment(label, content) {
   attachments.push({ id: crypto.randomUUID(), type: 'text', label, content });
@@ -1800,10 +2710,11 @@ byId('rail-git').addEventListener('click', () => toggleWorkbench());
 byId('rail-term').addEventListener('click', () => toggleTerminal());
 byId('rail-theme').addEventListener('click', () => { syncAppearanceInputs(); byId('settings').showModal(); });
 byId('rail-eco').addEventListener('click', () => openEcoDialog('discover'));
-byId('git-changes-bar').addEventListener('click', () => toggleWorkbench(true));
+byId('git-badge').addEventListener('click', () => toggleWorkbench(true));
 
 // Live Cloud Quota (official `agy -p "/usage" --output-format json`, 0 token cost) + Context Usage
 const QUOTA_CACHE_KEY = 'hachimi-cloud-quota-v1';
+const LAST_SESSION_KEY = 'hachimi-last-session-v1';
 let cloudQuota = { synced: false, groups: [], summary: {}, updatedAt: 0, error: '' };
 let quotaLoading = false;
 let lastCtxUsage = { used: 0, size: 1048576 };
@@ -1820,6 +2731,12 @@ function fmtResetCountdown(isoTime) {
   if (!Number.isFinite(ms) || ms <= Date.UTC(1971, 0, 1)) return '';
   const diffMs = ms - Date.now();
   if (diffMs <= 0) return '即将重置';
+  const totalSecs = Math.ceil(diffMs / 1000);
+  if (totalSecs < 600) {
+    const mins = Math.floor(totalSecs / 60);
+    const secs = totalSecs % 60;
+    return mins > 0 ? `${mins}分${String(secs).padStart(2, '0')}秒后重置` : `${secs}秒后重置`;
+  }
   const totalMins = Math.ceil(diffMs / 60000);
   const days = Math.floor(totalMins / (24 * 60));
   const hours = Math.floor((totalMins % (24 * 60)) / 60);
@@ -1837,11 +2754,63 @@ function quotaLevelClass(pct) {
 
 function fmtSyncClock(ts) {
   if (!ts) return '等待同步';
+  const secAgo = Math.max(0, Math.floor((Date.now() - ts) / 1000));
   const d = new Date(ts);
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
   const ss = String(d.getSeconds()).padStart(2, '0');
-  return `同步于 ${hh}:${mm}:${ss}`;
+  const rel = secAgo < 5 ? '刚刚' : secAgo < 60 ? `${secAgo}秒前` : `${Math.floor(secAgo / 60)}分钟前`;
+  return `${hh}:${mm}:${ss} · ${rel}`;
+}
+
+function hasAnyActiveTurn() {
+  if (busy) return true;
+  for (const slot of liveSlots.values()) {
+    if (slot.busy) return true;
+  }
+  return false;
+}
+
+let lastQuotaAutoResetAt = 0;
+function startLiveQuotaLoop() {
+  if (isSmokeMode) return;
+  // 1-second lightweight UI countdown & freshness ticker + auto-refresh when a bucket resets
+  setInterval(() => {
+    if (document.hidden || !cloudQuota?.updatedAt) return;
+    updateQuotaCard();
+    const buckets = [cloudQuota.summary?.gemini5h, cloudQuota.summary?.geminiWeekly, cloudQuota.summary?.claude5h, cloudQuota.summary?.claudeWeekly].filter(Boolean);
+    const justReset = buckets.some((b) => {
+      const ms = Date.parse(b.resetTime || '');
+      return Number.isFinite(ms) && ms > Date.UTC(1971, 0, 1) && ms <= Date.now() && ms >= cloudQuota.updatedAt;
+    });
+    if (justReset && !quotaLoading && Date.now() - lastQuotaAutoResetAt > 30000) {
+      lastQuotaAutoResetAt = Date.now();
+      void refreshUsageStats(true);
+    }
+  }, 1000);
+
+  // Adaptive zero-token official /usage background polling (20s while AI is busy, 45s while idle)
+  setInterval(() => {
+    if (document.hidden || quotaLoading) return;
+    const intervalMs = hasAnyActiveTurn() ? 20000 : 45000;
+    const ageMs = Date.now() - (cloudQuota?.updatedAt || 0);
+    if (ageMs >= intervalMs) {
+      void refreshUsageStats(true);
+    }
+  }, 5000);
+
+  // Immediate quiet sync when user switches back to Hachimi
+  window.addEventListener('focus', () => {
+    if (quotaLoading) return;
+    if (Date.now() - (cloudQuota?.updatedAt || 0) > 18000) {
+      void refreshUsageStats(false);
+    }
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && !quotaLoading && Date.now() - (cloudQuota?.updatedAt || 0) > 18000) {
+      void refreshUsageStats(false);
+    }
+  });
 }
 
 function applyQuotaMeter(pctElId, barElId, wrapElId, bucket) {
@@ -1898,9 +2867,10 @@ function updateQuotaCard(ctxUsed = null, ctxSize = null) {
   }
 
   const badge = byId('quota-sync-badge');
+  badge.classList.toggle('live', Boolean(cloudQuota.synced && !quotaLoading && !cloudQuota.stale));
   if (quotaLoading) badge.textContent = '同步中…';
   else if (cloudQuota.stale) badge.textContent = '缓存';
-  else if (cloudQuota.synced) badge.textContent = '';
+  else if (cloudQuota.synced) badge.textContent = '● 实时';
   else if (cloudQuota.error) badge.textContent = '未同步';
   else badge.textContent = '';
 
@@ -1986,7 +2956,8 @@ async function buildPaletteItems(query) {
     { title: '新建会话', sub: '快捷键 Ctrl+N · 开启新的 Antigravity 对话', run: () => openThread(null) },
     { title: '同步官方云端额度 (/usage)', sub: '立即查询 5h / 周剩余额度（零 Token 消耗）', run: () => refreshUsageStats(true) },
     { title: connected ? '重新连接 Antigravity' : '连接 Antigravity', sub: '建立或刷新 ACP 连接', run: () => connectOrChoose() },
-    { title: '终端登录 Antigravity (agy acp --login)', sub: '打开系统终端登录自己的 Google 账号', run: () => window.harness.cliLogin().catch(notice) },
+    { title: '登录 / 切换 Antigravity 账号', sub: '支持浏览器授权后粘贴授权码完成登录', run: () => void openCliLoginDialog() },
+    { title: '强制检查 / 更新 Antigravity CLI', sub: '避免旧版本 CLI 引发 4 倍额度消耗', run: () => void triggerCliUpdate(true) },
     { title: '切换代码工作台', sub: '文件树、多标签编辑器与彩色 Git Diff', run: () => toggleWorkbench() },
     { title: '切换集成终端', sub: '快捷键 Ctrl+`', run: () => toggleTerminal() },
     { title: '打开社区发现（GitHub 仓库直装 / 社区源）', sub: '零服务器去中心化社区扩展市场', run: () => openEcoDialog('discover') },
@@ -2244,8 +3215,16 @@ async function checkCliStatus() {
   try {
     const status = await window.harness.cliStatus();
     const proxyNote = status.proxyUrl ? ` · 代理 ${status.proxyUrl}` : ' · 直连';
+    const upd = status.updateState;
+    const updNote = upd?.status === 'updated'
+      ? ` · 已自动更新至 v${upd.toVersion || status.version}`
+      : upd?.status === 'up-to-date'
+        ? ' · 已是最新'
+        : upd?.status === 'failed'
+          ? ' · 自动更新失败（建议手动更新）'
+          : '';
     if (status.installed) {
-      el.textContent = `已就绪 · v${status.version}${proxyNote} (${status.path})`;
+      el.textContent = `已就绪 · v${status.version}${updNote}${proxyNote} (${status.path})`;
       if (!connected) {
         heroText.textContent = directory
           ? `检测到本机 Antigravity CLI v${status.version}${proxyNote} · 点击「立即连接」开始对话`
@@ -2257,6 +3236,172 @@ async function checkCliStatus() {
     }
   } catch (err) {
     el.textContent = err.message;
+  }
+}
+
+function handleCliUpdateState(state) {
+  if (!state || isSmokeMode) return;
+  if (state.status === 'checking') {
+    setEcoStatus('正在自动检查并更新 Antigravity CLI…');
+    return;
+  }
+  if (state.status === 'updated') {
+    const note = `Antigravity CLI 已自动更新至 v${state.toVersion || ''}`;
+    setEcoStatus(note);
+    if (!busy && !byId('turn-status').textContent) {
+      byId('turn-status').textContent = note;
+      setTimeout(() => {
+        if (byId('turn-status').textContent === note) byId('turn-status').textContent = '';
+      }, 4500);
+    }
+    void checkCliStatus();
+    return;
+  }
+  if (state.status === 'up-to-date') {
+    setEcoStatus(`Antigravity CLI 已是最新版 ${state.toVersion ? `v${state.toVersion}` : ''}`);
+    void checkCliStatus();
+    return;
+  }
+  if (state.status === 'failed') {
+    const warn = `⚠ Antigravity CLI 自动更新失败（旧版本可能触发 4 倍用量消耗）：${state.message || '请检查代理后重试'}`;
+    setEcoStatus(warn, true);
+    notice(warn);
+    void checkCliStatus();
+  }
+}
+
+async function triggerCliUpdate(manual = false) {
+  try {
+    if (manual) byId('cli-status-text').textContent = '正在更新 Antigravity CLI…';
+    const res = await window.harness.cliUpdate();
+    handleCliUpdateState(res);
+    return res;
+  } catch (err) {
+    setEcoStatus(err.message, true);
+    if (manual) notice(err);
+    return null;
+  }
+}
+
+window.harness.subscribeCliUpdate?.((state) => handleCliUpdateState(state));
+
+async function openCliLoginDialog() {
+  const dlg = byId('cli-login-dialog');
+  const statusEl = byId('cli-login-status');
+  const logEl = byId('cli-login-log');
+  const urlRow = byId('cli-login-url-row');
+  const urlPreview = byId('cli-login-url-preview');
+  const codeInput = byId('cli-login-code');
+  codeInput.value = '';
+  logEl.textContent = '';
+  urlRow.hidden = true;
+  urlPreview.textContent = '';
+  urlRow.dataset.url = '';
+  statusEl.className = 'login-status';
+  statusEl.textContent = '正在启动登录进程（agy acp --login）…';
+  cliLoginAutoReconnect = true;
+  if (!dlg.open) dlg.showModal();
+  try {
+    await window.harness.cliLoginStart();
+  } catch (err) {
+    statusEl.className = 'login-status err';
+    statusEl.textContent = err?.message || '启动登录失败';
+  }
+}
+
+window.harness.subscribeCliLogin?.((ev) => {
+  const dlg = byId('cli-login-dialog');
+  const statusEl = byId('cli-login-status');
+  const logEl = byId('cli-login-log');
+  const urlRow = byId('cli-login-url-row');
+  const urlPreview = byId('cli-login-url-preview');
+  if (!ev) return;
+  if (ev.type === 'output' && ev.text) {
+    logEl.textContent += ev.text;
+    logEl.scrollTop = logEl.scrollHeight;
+    if (/code|授权码|paste|enter/i.test(ev.text)) {
+      statusEl.className = 'login-status';
+      statusEl.textContent = '已在等待输入授权码：请从浏览器复制授权码并粘贴到上方提交';
+      byId('cli-login-code').focus();
+    }
+  } else if (ev.type === 'url' && ev.url) {
+    urlRow.hidden = false;
+    urlRow.dataset.url = ev.url;
+    urlPreview.textContent = ev.url;
+  } else if (ev.type === 'error') {
+    statusEl.className = 'login-status err';
+    statusEl.textContent = ev.message || '登录出错';
+  } else if (ev.type === 'done') {
+    if (ev.ok) {
+      statusEl.className = 'login-status ok';
+      statusEl.textContent = '✓ 登录成功！正在刷新 Antigravity 连接状态…';
+      void checkCliStatus();
+      setTimeout(() => {
+        if (dlg.open) dlg.close();
+        if (cliLoginAutoReconnect) {
+          cliLoginAutoReconnect = false;
+          void connect('auto');
+        }
+      }, 900);
+    } else {
+      statusEl.className = 'login-status err';
+      statusEl.textContent = `登录未完成（退出码 ${ev.code ?? '-'}），可点下方「重新发起登录」或改用外部终端登录。`;
+    }
+  }
+});
+
+async function openAcpDiagnosticsPreview() {
+  try {
+    const diag = await window.harness.acpDiagnostics(current?.session || null);
+    const lines = [
+      `=== Hachimi ACP 网络与内核诊断 ===`,
+      `当前代理: ${diag.proxyUrl || '(direct)'}`,
+      `CLI 版本: ${diag.cliVersion || '未知'}`,
+      `最近日志文件: ${diag.logFile || '(未找到)'}`,
+      '',
+      '--- ACP 进程 stderr（最近输出） ---',
+      ...(diag.stderr?.length ? diag.stderr : ['（暂无 stderr 输出）']),
+      '',
+      '--- acp-server 日志异常摘录 ---',
+      ...(diag.logLines?.length ? diag.logLines : ['（未捕获到异常行）'])
+    ];
+    renderPreviewPayload({
+      kind: 'code',
+      name: 'ACP 诊断日志.log',
+      ext: '.log',
+      text: lines.join('\n')
+    });
+  } catch (err) {
+    notice(err);
+  }
+}
+
+async function resetAndRetryLastTurn() {
+  if (busy || changing) return;
+  changing = true;
+  notice();
+  setConnection(false, '重置连接中…');
+  byId('turn-status').textContent = '正在清理旧代理连接并重建 ACP…';
+  refresh();
+  try {
+    const result = await window.harness.resetAndReconnect(current?.session || null, current?.directory || directory);
+    applyConnectionResult(result);
+    if (lastTurnPayload) {
+      const retryPayload = { ...lastTurnPayload, id: crypto.randomUUID() };
+      byId('turn-status').textContent = '已重建连接，正在重试发送…';
+      setTimeout(() => void dispatchTurn(retryPayload), 40);
+    } else {
+      byId('turn-status').textContent = '已重新连接 Antigravity';
+      setTimeout(() => {
+        if (byId('turn-status').textContent === '已重新连接 Antigravity') byId('turn-status').textContent = '';
+      }, 3000);
+    }
+  } catch (error) {
+    setConnection(false, current?.session ? '继续会话' : '连接 Antigravity');
+    notice(error);
+  } finally {
+    changing = false;
+    refresh();
   }
 }
 
@@ -2594,17 +3739,58 @@ byId('pack-import').addEventListener('click', async () => {
 });
 
 byId('cli-recheck').addEventListener('click', () => void checkCliStatus());
+byId('cli-update-btn').addEventListener('click', () => void triggerCliUpdate(true));
 byId('cli-install').addEventListener('click', async () => {
   try {
     await window.harness.cliInstall();
     setEcoStatus('已打开终端运行官方 Antigravity CLI 安装脚本（已自动注入当前代理），安装完成后点「重新检测」。');
   } catch (err) { setEcoStatus(err.message, true); }
 });
-byId('cli-login').addEventListener('click', async () => {
+byId('cli-login').addEventListener('click', () => void openCliLoginDialog());
+
+byId('cli-login-close').addEventListener('click', () => byId('cli-login-dialog').close());
+byId('cli-login-dialog').addEventListener('close', () => { void window.harness.cliLoginCancel().catch(() => {}); });
+byId('cli-login-open-url').addEventListener('click', () => {
+  const url = byId('cli-login-url-row').dataset.url;
+  if (url) void window.harness.openExternal(url).catch(() => {});
+});
+byId('cli-login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const statusEl = byId('cli-login-status');
   try {
-    await window.harness.cliLogin();
-    setEcoStatus('已打开终端执行 agy acp --login（已自动注入当前代理），完成登录后回来重连。');
-  } catch (err) { setEcoStatus(err.message, true); }
+    await window.harness.cliLoginSubmitCode(byId('cli-login-code').value);
+    statusEl.className = 'login-status';
+    statusEl.textContent = '已提交授权码，正在等待 Antigravity 确认…';
+  } catch (err) {
+    statusEl.className = 'login-status err';
+    statusEl.textContent = err.message;
+  }
+});
+byId('cli-login-paste-btn').addEventListener('click', async () => {
+  const statusEl = byId('cli-login-status');
+  try {
+    const clip = (await navigator.clipboard?.readText())?.trim() || '';
+    if (!clip) {
+      statusEl.className = 'login-status err';
+      statusEl.textContent = '剪贴板为空，请先在浏览器点 Copy to Clipboard';
+      return;
+    }
+    byId('cli-login-code').value = clip;
+    await window.harness.cliLoginSubmitCode(clip);
+    statusEl.className = 'login-status';
+    statusEl.textContent = '已从剪贴板粘贴并提交授权码，正在校验…';
+  } catch (err) {
+    statusEl.className = 'login-status err';
+    statusEl.textContent = err?.message || '读取剪贴板失败，请手动 Ctrl+V 粘贴后点提交';
+  }
+});
+byId('cli-login-restart').addEventListener('click', () => void openCliLoginDialog());
+byId('cli-login-external').addEventListener('click', async () => {
+  byId('cli-login-dialog').close();
+  try {
+    await window.harness.cliLoginExternal();
+    setEcoStatus('已打开外部终端执行 agy acp --login，完成登录后回来重连。');
+  } catch (err) { notice(err); }
 });
 byId('cli-form').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -2643,7 +3829,7 @@ function updateConnPopover() {
 }
 
 function refresh() {
-  const hasDraft = Boolean(promptInput.value.trim() || attachments.length);
+  const hasDraft = Boolean(promptInput.value.trim() || attachments.length || activeQuote);
   const sendBtn = byId('send');
   sendBtn.disabled = !directory || changing || !hasDraft;
   sendBtn.classList.toggle('queue-mode', busy);
@@ -2666,7 +3852,9 @@ function characterState(label) {
   pose = poses[label] ?? 'idle';
   updateCharacter();
   setPill('character-state', label, busy);
-  byId('companion').classList.toggle('running', busy);
+  const comp = byId('companion');
+  comp.classList.toggle('running', busy);
+  comp.classList.toggle('error', pose === 'error');
 }
 
 function setConnection(value, label) {
@@ -2739,7 +3927,7 @@ function renderConfig(configs) {
   refresh();
 }
 
-function addMessage(role, text = '', thumbs = []) {
+function addMessage(role, text = '', thumbs = [], fileCards = [], quote = null) {
   byId('empty').hidden = true;
   const wrap = document.createElement('div');
   wrap.className = 'message-wrap ' + role;
@@ -2749,16 +3937,69 @@ function addMessage(role, text = '', thumbs = []) {
   article.dataset.raw = text;
 
   if (role === 'user') {
+    const normQuote = normalizeQuotePayload(quote);
+    if (normQuote) {
+      const qChip = document.createElement('div');
+      qChip.className = 'msg-quote-chip';
+      const qLabel = document.createElement('div');
+      qLabel.className = 'msg-quote-chip-label';
+      qLabel.textContent = `引用 · ${normQuote.label}`;
+      const qText = document.createElement('div');
+      qText.className = 'msg-quote-chip-text';
+      qText.textContent = normQuote.text;
+      qChip.append(qLabel, qText);
+      article.append(qChip);
+    }
     if (thumbs.length) {
       const row = document.createElement('div');
       row.className = 'msg-thumbs';
-      for (const url of thumbs) {
+      for (const item of thumbs) {
+        const url = typeof item === 'string' ? item : item?.previewUrl;
+        if (!url) continue;
         const img = document.createElement('img');
         img.src = url;
-        img.alt = '附件图片';
+        img.alt = (typeof item === 'object' && item?.label) || '附件图片';
+        img.title = '点击在右侧大图预览';
+        img.addEventListener('click', () => {
+          renderPreviewPayload({
+            kind: 'image',
+            name: (typeof item === 'object' && item?.label) || '图片预览',
+            fsPath: (typeof item === 'object' && item?.filePath) || '',
+            size: (typeof item === 'object' && item?.size) || 0,
+            dataUrl: url
+          });
+        });
         row.append(img);
       }
       article.append(row);
+    }
+    if (fileCards.length) {
+      const fRow = document.createElement('div');
+      fRow.className = 'msg-file-cards';
+      for (const f of fileCards) {
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = 'msg-file-card';
+        card.title = '点击在右侧预览';
+        const badge = document.createElement('span');
+        const info = fileKindInfo(f.kind || 'file', f.ext);
+        badge.className = 'file-kind-badge ' + info.cls;
+        badge.textContent = info.badge;
+        const meta = document.createElement('span');
+        meta.className = 'msg-file-card-info';
+        const nameEl = document.createElement('strong');
+        nameEl.textContent = f.label || '文件';
+        meta.append(nameEl);
+        if (f.size) {
+          const sz = document.createElement('small');
+          sz.textContent = formatBytes(f.size);
+          meta.append(sz);
+        }
+        card.append(badge, meta);
+        card.addEventListener('click', () => openPreviewForAttachment(f));
+        fRow.append(card);
+      }
+      article.append(fRow);
     }
     if (text) {
       const cmd = detectSlashCommand(text);
@@ -2774,6 +4015,7 @@ function addMessage(role, text = '', thumbs = []) {
     }
   } else if (role === 'agent' && text) {
     window.renderMarkdown(article, text);
+    article.classList.toggle('alert-warning', Boolean(classifySystemAlert(text)));
   } else {
     article.textContent = text;
   }
@@ -2786,12 +4028,21 @@ function addMessage(role, text = '', thumbs = []) {
   copyBtn.textContent = '复制';
   copyBtn.addEventListener('click', () => {
     const raw = article.dataset.raw || article.textContent;
-    navigator.clipboard?.writeText(raw).then(() => {
+    if (copyText(raw)) {
       copyBtn.textContent = '已复制';
       setTimeout(() => { copyBtn.textContent = '复制'; }, 1200);
-    }).catch(() => {});
+    }
   });
-  actions.append(copyBtn);
+  const quoteBtn = document.createElement('button');
+  quoteBtn.type = 'button';
+  quoteBtn.className = 'msg-act-btn';
+  quoteBtn.textContent = '引用';
+  quoteBtn.addEventListener('click', () => {
+    const raw = (article.dataset.raw || article.textContent || '').trim();
+    if (!raw) return;
+    setComposerQuote(raw, role);
+  });
+  actions.append(copyBtn, quoteBtn);
 
   if (role === 'user') {
     const reuseBtn = document.createElement('button');
@@ -2892,22 +4143,39 @@ function triggerFinishGlow(el) {
   setTimeout(() => el.classList.remove('just-done'), 1700);
 }
 
-function finishThinkingIndicator(autoCollapse = true) {
+function markThoughtCardFailed(node, labelEl, timeEl, startMs, hasText) {
+  if (!node) return;
+  node.classList.remove('active', 'done-glow');
+  node.classList.add('error-glow');
+  const sec = startMs ? ((Date.now() - startMs) / 1000).toFixed(1) : '';
+  if (labelEl) {
+    labelEl.textContent = hasText
+      ? (sec ? `思考中断 ${sec}s · 思考链` : '思考中断 · 思考链')
+      : (sec ? `思考中断 ${sec}s` : '思考中断');
+  }
+  if (timeEl) timeEl.textContent = hasText ? '点击展开/收起' : '';
+}
+
+function finishThinkingIndicator(autoCollapse = true, { failed = false } = {}) {
   if (!thoughtNode || thoughtDone) return;
   thoughtDone = true;
   clearThoughtTimer();
   thoughtNode.classList.remove('active');
-  thoughtNode.classList.add('done-glow');
-  triggerFinishGlow(thoughtNode);
-  const sec = thoughtStartMs ? ((Date.now() - thoughtStartMs) / 1000).toFixed(1) : '';
   const hasText = Boolean(thoughtRaw.trim());
   thoughtNode.classList.toggle('empty-body', !hasText);
-  if (thoughtLabelEl) {
-    thoughtLabelEl.textContent = hasText
-      ? (sec ? `已思考 ${sec}s · 思考链` : '思考过程')
-      : (sec ? `已思考 ${sec}s` : '已思考');
+  if (failed) {
+    markThoughtCardFailed(thoughtNode, thoughtLabelEl, thoughtTimeEl, thoughtStartMs, hasText);
+  } else {
+    thoughtNode.classList.add('done-glow');
+    triggerFinishGlow(thoughtNode);
+    const sec = thoughtStartMs ? ((Date.now() - thoughtStartMs) / 1000).toFixed(1) : '';
+    if (thoughtLabelEl) {
+      thoughtLabelEl.textContent = hasText
+        ? (sec ? `已思考 ${sec}s · 思考链` : '思考过程')
+        : (sec ? `已思考 ${sec}s` : '已思考');
+    }
+    if (thoughtTimeEl) thoughtTimeEl.textContent = hasText ? '点击展开/收起' : '';
   }
-  if (thoughtTimeEl) thoughtTimeEl.textContent = hasText ? '点击展开/收起' : '';
   if (autoCollapse && !hasText) thoughtNode.open = false;
 }
 
@@ -3252,7 +4520,10 @@ function showPlan(update, { persist = true } = {}) {
   dock.classList.toggle('active', !allDone && !planPaused);
   dock.classList.toggle('paused', !allDone && planPaused);
   dock.classList.toggle('all-done', allDone);
-  if (!wasAllDone && allDone) triggerFinishGlow(dock);
+  if (!wasAllDone && allDone) {
+    triggerFinishGlow(dock);
+    playNotificationSound('done');
+  }
 
   if (doneBtn) doneBtn.hidden = allDone;
   if (pauseBtn) {
@@ -3365,6 +4636,12 @@ function showPermission(data) {
   permissions.set(data.id, card);
   byId('permissions').append(card);
   characterState('等待确认');
+  playNotificationSound('attention');
+  sendDesktopNotification({
+    title: 'Hachimi 需要你的权限确认',
+    body: data?.toolCall?.title || 'AI 正在等待你确认一项操作',
+    sessionId: current?.session || null
+  });
   updateHistory();
 }
 
@@ -3387,6 +4664,7 @@ function handleBackgroundAcpEvent(slot, type, data) {
       const cleanBg = stripGoalDirectives(slot.replyRaw);
       slot.reply.dataset.raw = cleanBg;
       window.renderMarkdown(slot.reply, cleanBg);
+      slot.reply.classList.toggle('alert-warning', Boolean(classifySystemAlert(cleanBg)));
     }
     slot.finishStreaming?.();
     return;
@@ -3613,38 +4891,29 @@ window.harness.subscribe(({ type, data, sessionId }) => {
 async function refreshGitStatus() {
   const badge = byId('git-badge');
   const railBadge = byId('rail-git-count');
-  const changesBar = byId('git-changes-bar');
   if (!directory) {
     gitInfo = { isRepo: false, branch: '', files: {}, dirtyCount: 0, insertions: 0, deletions: 0 };
     badge.hidden = true;
     railBadge.hidden = true;
-    changesBar.hidden = true;
     return;
   }
   try {
     gitInfo = await window.harness.gitStatus();
     if (gitInfo.isRepo) {
       badge.textContent = `${gitInfo.branch}${gitInfo.dirtyCount ? ` · ${gitInfo.dirtyCount}` : ''}`;
+      badge.title = gitInfo.dirtyCount
+        ? `当前仓库 ${gitInfo.branch} 分支有 ${gitInfo.dirtyCount} 个变更文件 (+${gitInfo.insertions || 0} / -${gitInfo.deletions || 0})，点击打开代码工作台查看`
+        : `当前仓库 ${gitInfo.branch} 分支工作区干净`;
       badge.hidden = false;
       railBadge.textContent = String(gitInfo.dirtyCount);
       railBadge.hidden = !gitInfo.dirtyCount;
-      if (gitInfo.dirtyCount > 0) {
-        byId('git-changes-files').textContent = `${gitInfo.dirtyCount} files changed`;
-        byId('git-changes-ins').textContent = `+${gitInfo.insertions || 0}`;
-        byId('git-changes-del').textContent = `-${gitInfo.deletions || 0}`;
-        changesBar.hidden = false;
-      } else {
-        changesBar.hidden = true;
-      }
     } else {
       badge.hidden = true;
       railBadge.hidden = true;
-      changesBar.hidden = true;
     }
   } catch {
     badge.hidden = true;
     railBadge.hidden = true;
-    changesBar.hidden = true;
   }
 }
 
@@ -3682,6 +4951,33 @@ function showDirectory(value) {
   refresh();
 }
 
+function applyConnectionResult(result) {
+  current ??= { id: result.session || crypto.randomUUID(), title: '新会话', turns: [] };
+  current.session = result.session;
+  current.directory = result.directory;
+  if (!isSmokeMode && current.session) {
+    try { localStorage.setItem(LAST_SESSION_KEY, current.session); } catch {}
+  }
+  connMeta = {
+    agent: result.agent || 'Antigravity',
+    version: result.agentVersion || '',
+    tier: result.tier || '',
+    mcpCount: result.mcpCount || 0,
+    supportsImage: result.supportsImage !== false
+  };
+  if (Array.isArray(result.remoteSessions)) {
+    remoteSessions = result.remoteSessions;
+  }
+  showDirectory(result.directory);
+  const tierSuffix = connMeta.tier ? ` · ${connMeta.tier}` : ' 已连接';
+  setConnection(true, `${connMeta.agent}${tierSuffix}`);
+  renderConfig(result.options);
+  updateHistory();
+  if (!isSmokeMode && !isLiveMode && (!cloudQuota.synced || cloudQuota.stale)) {
+    void refreshUsageStats(false);
+  }
+}
+
 async function connect(mode = 'auto', skipReplay = false) {
   changing = true;
   connPopover.hidden = true;
@@ -3689,27 +4985,7 @@ async function connect(mode = 'auto', skipReplay = false) {
   if (!connected) setConnection(false, '连接中…');
   try {
     const result = await window.harness.connect(current?.session, current?.directory || directory, mode, skipReplay);
-    current ??= { id: result.session || crypto.randomUUID(), title: '新会话', turns: [] };
-    current.session = result.session;
-    current.directory = result.directory;
-    connMeta = {
-      agent: result.agent || 'Antigravity',
-      version: result.agentVersion || '',
-      tier: result.tier || '',
-      mcpCount: result.mcpCount || 0,
-      supportsImage: result.supportsImage !== false
-    };
-    if (Array.isArray(result.remoteSessions)) {
-      remoteSessions = result.remoteSessions;
-    }
-    showDirectory(result.directory);
-    const tierSuffix = connMeta.tier ? ` · ${connMeta.tier}` : ' 已连接';
-    setConnection(true, `${connMeta.agent}${tierSuffix}`);
-    renderConfig(result.options);
-    updateHistory();
-    if (!isSmokeMode && !isLiveMode && (!cloudQuota.synced || cloudQuota.stale)) {
-      void refreshUsageStats(false);
-    }
+    applyConnectionResult(result);
     return true;
   } catch (error) {
     setConnection(false, current?.session ? '继续会话' : '连接 Antigravity');
@@ -3727,7 +5003,7 @@ async function connectOrChoose() {
 }
 
 async function syncRemoteSessions() {
-  if (isSmokeMode) return;
+  if (isSmokeMode) return [];
   try {
     const list = await window.harness.listSessions();
     if (Array.isArray(list)) {
@@ -3737,6 +5013,7 @@ async function syncRemoteSessions() {
   } catch (err) {
     notice(err);
   }
+  return remoteSessions;
 }
 
 function renderQueueBar() {
@@ -3899,19 +5176,23 @@ async function triggerQueuedItem(itemId) {
 
 function captureComposerPayload() {
   const userText = promptInput.value.trim();
-  const textAtts = attachments.filter((a) => a.type === 'text');
+  const nonImgAtts = attachments.filter((a) => a.type !== 'image');
   const imgAtts = attachments.filter((a) => a.type === 'image');
-  const fullPrompt = [...textAtts.map((a) => a.content), userText].filter(Boolean).join('\n\n');
+  const quote = activeQuote ? { ...activeQuote } : null;
+  const quoteBlock = quote
+    ? `[引用 · ${quote.label}]\n` + quote.text.split('\n').map((l) => `> ${l}`).join('\n')
+    : '';
+  const fullPrompt = [quoteBlock, ...nonImgAtts.map((a) => a.content).filter(Boolean), userText].filter(Boolean).join('\n\n');
   if (!fullPrompt && !imgAtts.length) return null;
-  const displayText = textAtts.length
-    ? `[附件: ${textAtts.map((a) => a.label).join(', ')}]\n${userText}`
-    : userText;
+  const displayText = userText;
   return {
     id: crypto.randomUUID(),
     userText,
     displayText,
     fullPrompt,
-    thumbUrls: imgAtts.map((a) => a.previewUrl).filter(Boolean),
+    quote,
+    thumbUrls: imgAtts.map((a) => ({ label: a.label, filePath: a.filePath, size: a.size, previewUrl: a.previewUrl })).filter((x) => x.previewUrl),
+    fileCards: nonImgAtts.map((a) => ({ type: a.type, kind: a.kind, ext: a.ext, label: a.label, filePath: a.filePath, size: a.size, content: a.content, previewUrl: a.previewUrl })),
     imagePayload: imgAtts.map((a) => ({ data: a.data, mimeType: a.mimeType }))
   };
 }
@@ -3934,6 +5215,7 @@ async function send(interruptNow = false) {
   autoGrowPrompt();
   attachments.length = 0;
   renderAttachments();
+  clearComposerQuote();
   notice();
 
   if (busy) {
@@ -3967,6 +5249,7 @@ async function dispatchTurn(payload) {
 
   const runThread = current;
   const runSessionId = current?.session || null;
+  lastTurnPayload = payload;
 
   notice();
   reply = null;
@@ -3974,21 +5257,25 @@ async function dispatchTurn(payload) {
   resetThoughtState();
   seedGoalPlan(payload.userText);
 
-  addMessage('user', payload.displayText, payload.thumbUrls);
+  addMessage('user', payload.displayText, payload.thumbUrls, payload.fileCards || [], payload.quote || null);
   if (!runThread.turns.length) {
-    runThread.title = (payload.userText || payload.displayText || '图片对话').replace(/\s+/g, ' ').slice(0, 46);
+    const firstFile = payload.fileCards?.[0]?.label;
+    runThread.title = (payload.userText || payload.displayText || payload.quote?.text || (firstFile ? `文件: ${firstFile}` : '图片对话')).replace(/\s+/g, ' ').slice(0, 46);
   }
-  const turn = { user: payload.displayText || '[图片]', assistant: '' };
+  const turn = { user: payload.displayText || (payload.fileCards?.length ? `[文件: ${payload.fileCards.map((f) => f.label).join(', ')}]` : (payload.quote ? '[引用回复]' : '[图片]')), assistant: '', ...(payload.quote ? { quote: payload.quote } : {}) };
   runThread.turns.push(turn);
   updateHistory();
 
   busy = true;
+  activeTurnErrored = false;
   if (!isSmokeMode) startThinkingIndicator();
   characterState('处理中');
   byId('turn-status').textContent = '正在思考…';
   refresh();
 
   let stopReason = '';
+  let turnFailed = false;
+  let turnErrorText = '';
   const streamed = new Promise((resolve) => { finishStreaming = resolve; });
   try {
     const response = await window.harness.send(payload.fullPrompt, payload.imagePayload, runSessionId);
@@ -4002,6 +5289,8 @@ async function dispatchTurn(payload) {
       }
     }
   } catch (error) {
+    turnFailed = true;
+    turnErrorText = String(error?.message ?? error ?? '').trim();
     if (current === runThread) {
       notice(error);
       byId('turn-status').textContent = '请求失败';
@@ -4023,11 +5312,54 @@ async function dispatchTurn(payload) {
         if (fin.changed) showPlan({ entries: fin.entries });
       }
       updateHistory();
-      characterState(turn.assistant ? '完成' : '待机');
-      void refreshGitStatus();
-      if (!isSmokeMode) void refreshUsageStats(true);
+      const replyAlert = classifySystemAlert(turn.assistant);
+      const isErrorTurn = turnFailed || Boolean(replyAlert);
+      activeTurnErrored = isErrorTurn;
+      if (isErrorTurn && thoughtNode) {
+        markThoughtCardFailed(thoughtNode, thoughtLabelEl, thoughtTimeEl, thoughtStartMs, Boolean(thoughtRaw.trim()));
+      }
       const shouldDrain = !queuePaused && messageQueue.length > 0 && connected && !changing && (stopReason !== 'cancelled' || drainAfterCancel);
       drainAfterCancel = false;
+      const hasUnfinishedPlan = Boolean(currentPlanEntries?.length && currentPlanEntries.some((e) => e.status === 'pending' || e.status === 'in_progress'));
+      const needsUserChoice = Boolean(reply?.querySelector('.qa-card'));
+      const isNormalEnd = !stopReason || stopReason === 'end_turn';
+
+      if (isErrorTurn) {
+        characterState('出错');
+        playNotificationSound('attention');
+        sendDesktopNotification({
+          title: `Hachimi 遇到异常：${runThread.title || '当前会话'}`,
+          body: (turnErrorText || turn.assistant).replace(/\s+/g, ' ').slice(0, 120),
+          sessionId: runSessionId || runThread.id
+        });
+      } else if (stopReason === 'cancelled') {
+        characterState('待机');
+      } else if (shouldDrain) {
+        characterState('处理中');
+      } else if (needsUserChoice) {
+        characterState('等待确认');
+        playNotificationSound('attention');
+        sendDesktopNotification({
+          title: `Hachimi 需要你的确认：${runThread.title || '当前会话'}`,
+          body: turn.assistant.replace(/\s+/g, ' ').slice(0, 120),
+          sessionId: runSessionId || runThread.id
+        });
+      } else if (hasUnfinishedPlan || planPaused || !isNormalEnd) {
+        characterState('待机');
+      } else if (turn.assistant) {
+        characterState('完成');
+        playNotificationSound('done');
+        sendDesktopNotification({
+          title: `Hachimi 已完成：${runThread.title || '当前会话'}`,
+          body: turn.assistant.replace(/\s+/g, ' ').slice(0, 120),
+          sessionId: runSessionId || runThread.id
+        });
+      } else {
+        characterState('待机');
+      }
+
+      void refreshGitStatus();
+      if (!isSmokeMode) void refreshUsageStats(true);
       refresh();
       if (shouldDrain) {
         const next = messageQueue.shift();
@@ -4038,12 +5370,20 @@ async function dispatchTurn(payload) {
     } else {
       // Finished in background while user is working in another session/project!
       const bgSlot = liveSlots.get(runThread.id) || (runSessionId ? slotBySessionId.get(runSessionId) : null);
+      const rawBg = bgSlot ? (bgSlot.replyRaw || bgSlot.reply?.textContent || '') : '';
       if (bgSlot) {
         bgSlot.busy = false;
         bgSlot.finishStreaming = null;
-        bgSlot.turnStatus = stopReason === 'cancelled' ? '已停止' : '';
-        const rawBg = bgSlot.replyRaw || bgSlot.reply?.textContent || '';
+        bgSlot.turnStatus = turnFailed ? '请求失败' : (stopReason === 'cancelled' ? '已停止' : '');
         turn.assistant = stripGoalDirectives(rawBg);
+      }
+      const bgAlert = classifySystemAlert(turn.assistant);
+      const bgFailed = turnFailed || Boolean(bgAlert);
+      if (bgSlot) {
+        bgSlot.errored = bgFailed;
+        if (bgFailed && bgSlot.thoughtNode) {
+          markThoughtCardFailed(bgSlot.thoughtNode, bgSlot.thoughtLabelEl, bgSlot.thoughtTimeEl, bgSlot.thoughtStartMs, Boolean(bgSlot.thoughtRaw?.trim()));
+        }
         if (bgSlot.planEntries?.length) {
           const fin = finalizePlanEntries(bgSlot.planEntries, {
             stopReason,
@@ -4063,10 +5403,38 @@ async function dispatchTurn(payload) {
           }
         }
       }
+      const bgHasUnfinishedPlan = Boolean(bgSlot?.planEntries?.length && bgSlot.planEntries.some((e) => e.status === 'pending' || e.status === 'in_progress'));
+      const bgNeedsUserChoice = Boolean(bgSlot?.reply?.querySelector('.qa-card'));
+      const bgIsNormalEnd = !stopReason || stopReason === 'end_turn';
       if (runThread.id) {
         const meta = getMeta(runThread.id);
         sessionMeta[runThread.id] = { ...meta, unread: true };
         saveSessionMeta();
+      }
+      if (bgFailed) {
+        playNotificationSound('attention');
+        sendDesktopNotification({
+          title: `后台会话出错：${runThread.title || '新会话'}`,
+          body: (turnErrorText || turn.assistant || '请返回查看报错详情').replace(/\s+/g, ' ').slice(0, 120),
+          sessionId: runSessionId || runThread.id,
+          force: true
+        });
+      } else if (bgNeedsUserChoice) {
+        playNotificationSound('attention');
+        sendDesktopNotification({
+          title: `后台会话需要确认：${runThread.title || '新会话'}`,
+          body: turn.assistant.replace(/\s+/g, ' ').slice(0, 120),
+          sessionId: runSessionId || runThread.id,
+          force: true
+        });
+      } else if (!bgHasUnfinishedPlan && !bgSlot?.planPaused && bgIsNormalEnd && stopReason !== 'cancelled' && turn.assistant && !bgSlot?.queue?.length) {
+        playNotificationSound('done');
+        sendDesktopNotification({
+          title: `后台会话已完成：${runThread.title || '新会话'}`,
+          body: turn.assistant.replace(/\s+/g, ' ').slice(0, 120),
+          sessionId: runSessionId || runThread.id,
+          force: true
+        });
       }
       if (!isSmokeMode) void refreshUsageStats(true);
       updateHistory();
@@ -4173,6 +5541,18 @@ sessionMenuEl.addEventListener('click', async (e) => {
     saveSessionMeta();
     updateHistory();
   } else if (act === 'delete') {
+    // Evict from liveSlots & persisted workstates so deleted conversations never reappear
+    const deletedSlot = liveSlots.get(target.id) || (target.session ? slotBySessionId.get(target.session) : null);
+    if (deletedSlot) {
+      liveSlots.delete(deletedSlot.id);
+      if (deletedSlot.sessionId) slotBySessionId.delete(deletedSlot.sessionId);
+    }
+    liveSlots.delete(target.id);
+    if (target.session) slotBySessionId.delete(target.session);
+    delete persistedWorkstates[workstateKey(target)];
+    try { localStorage.setItem(WORKSTATE_KEY, JSON.stringify(persistedWorkstates)); } catch {}
+    sessionDrafts.delete(draftKeyOf(target));
+
     if (target.remote) {
       sessionMeta[target.id] = { ...meta, hidden: true };
       saveSessionMeta();
@@ -4180,8 +5560,19 @@ sessionMenuEl.addEventListener('click', async (e) => {
       threads = threads.filter((t) => t.id !== target.id);
       try { localStorage.setItem('threads', JSON.stringify(threads)); } catch {}
     }
-    if (current?.id === target.id) void openThread(null);
-    else updateHistory();
+
+    const wasCurrent = Boolean(current && (current.id === target.id || (target.session && current.session === target.session)));
+    if (wasCurrent) {
+      const deadSid = current.session;
+      const wasBusy = busy;
+      current = null;
+      busy = false;
+      connected = false;
+      if (deadSid && !wasBusy) void window.harness.disconnect(deadSid).catch(() => {});
+      void openThread(null);
+    } else {
+      updateHistory();
+    }
   }
 });
 
@@ -4295,10 +5686,12 @@ function updateHistory() {
     if (t.session) seenSessions.add(t.session);
     merged.push(t);
   }
-  // Also include any live background running sessions not yet persisted in threads
+  // Only include live background sessions that actually have messages, running turns, or pending permissions
   for (const slot of liveSlots.values()) {
     const t = slot.thread;
     if (!t || seenIds.has(t.id) || (t.session && seenSessions.has(t.session))) continue;
+    const hasActivity = Boolean(slot.busy || slot.permissions?.size || t.turns?.length || t.remote);
+    if (!hasActivity) continue;
     seenIds.add(t.id);
     merged.unshift(t);
   }
@@ -4403,7 +5796,13 @@ function updateHistory() {
 function saveActiveToSlot() {
   if (!current) return;
   const hasNodes = Boolean(stack.querySelector('.message-wrap,.tool,.thought'));
-  if (!busy && !connected && !hasNodes && !permissions.size && !messageQueue.length) return;
+  const hasRealContent = Boolean(busy || hasNodes || current.turns?.length || current.remote || permissions.size || messageQueue.length);
+  if (!hasRealContent) {
+    // Discard empty idle draft instead of turning it into a phantom sidebar session!
+    liveSlots.delete(current.id);
+    if (current.session) slotBySessionId.delete(current.session);
+    return;
+  }
 
   const existing = liveSlots.get(current.id) || (current.session ? slotBySessionId.get(current.session) : null);
   const stageEl = existing?.stageEl || document.createElement('div');
@@ -4449,6 +5848,7 @@ function saveActiveToSlot() {
     queue: [...messageQueue],
     queuePaused,
     drainAfterCancel,
+    errored: activeTurnErrored,
     turnStatus: byId('turn-status').textContent,
     finishStreaming
   };
@@ -4477,6 +5877,7 @@ function saveActiveToSlot() {
   finishStreaming = null;
   busy = false;
   connected = false;
+  activeTurnErrored = false;
 }
 
 function restoreSlotToActive(slot) {
@@ -4506,6 +5907,7 @@ function restoreSlotToActive(slot) {
   finishStreaming = slot.finishStreaming;
   busy = slot.busy;
   connected = slot.connected;
+  activeTurnErrored = Boolean(slot.errored);
 
   stack.querySelectorAll('.message-wrap,.tool,.thought,.plan-card').forEach((el) => el.remove());
   for (const el of [...slot.stageEl.children]) stack.append(el);
@@ -4524,7 +5926,7 @@ function restoreSlotToActive(slot) {
   const tierSuffix = connMeta.tier ? ` · ${connMeta.tier}` : ' 已连接';
   setConnection(connected, connected ? `${connMeta.agent}${tierSuffix}` : (current?.session ? '继续会话' : '连接 Antigravity'));
   renderConfig(slot.options || []);
-  characterState(permissions.size ? '等待确认' : (busy ? '处理中' : '待机'));
+  characterState(permissions.size ? '等待确认' : (busy ? '处理中' : (slot.errored ? '出错' : '待机')));
   messages.scrollTop = messages.scrollHeight;
 }
 
@@ -4544,6 +5946,9 @@ function draftKeyOf(t) {
 async function openRemoteSession(remote) {
   if (changing) return;
   if (current?.session === remote.session && (connected || busy)) return;
+  if (!isSmokeMode && remote?.session) {
+    try { localStorage.setItem(LAST_SESSION_KEY, remote.session); } catch {}
+  }
 
   if (current) {
     sessionDrafts.set(draftKeyOf(current), promptInput.value);
@@ -4641,6 +6046,9 @@ async function openThread(thread, targetDirectory = null) {
 
   // Instant 0ms restore if switching back to a live/background session slot!
   if (thread) {
+    if (!isSmokeMode && thread.session) {
+      try { localStorage.setItem(LAST_SESSION_KEY, thread.session); } catch {}
+    }
     const existingSlot = liveSlots.get(thread.id) || (thread.session ? slotBySessionId.get(thread.session) : null);
     if (existingSlot) {
       restoreSlotToActive(existingSlot);
@@ -4658,9 +6066,9 @@ async function openThread(thread, targetDirectory = null) {
     }
   }
 
-  // Never kill a busy background session! Only disconnect an idle previous session in smoke mode.
-  const keepWarmNew = !thread && (prevConnected || prevBusy) && !isSmokeMode && !isLiveMode;
-  if (!keepWarmNew && !prevBusy && prevThread?.session && isSmokeMode && !thread) {
+  // Never eagerly create a phantom ACP session when opening an empty new-chat canvas or after deleting a session.
+  // Session creation happens lazily the moment the user actually sends a message (dispatchTurn -> connect()).
+  if (!prevBusy && prevThread?.session && !thread && isSmokeMode) {
     changing = true;
     refresh();
     try { await window.harness.disconnect(prevThread.session); }
@@ -4688,32 +6096,27 @@ async function openThread(thread, targetDirectory = null) {
     promptInput.value = sessionDrafts.get(draftKeyOf(thread)) ?? '';
     attachments.length = 0;
     renderAttachments();
+    clearComposerQuote();
     restorePersistedWorkstate(workstateKey(thread), { restoreDraft: !promptInput.value });
   }
   autoGrowPrompt();
   notice();
   byId('turn-status').textContent = '';
   for (const turn of thread?.turns ?? []) {
-    addMessage('user', turn.user);
+    addMessage('user', turn.user, [], [], turn.quote || null);
     if (turn.assistant) addMessage('agent', turn.assistant);
   }
   if (thread?.directory) showDirectory(await window.harness.restoreWorkspace(thread.directory));
   else if (targetDirectory) {
     try { showDirectory(await window.harness.restoreWorkspace(targetDirectory)); } catch { showDirectory(targetDirectory); }
-  } else if (!directory && !keepWarmNew) {
+  } else if (!directory) {
     await window.harness.initial().then(({ directory: initial }) => showDirectory(initial));
   }
 
-  if (keepWarmNew) {
-    setConnection(false, '连接中…');
-    updateHistory();
-    void connect('new');
-  } else {
-    setConnection(false, thread?.session ? '继续会话' : '连接 Antigravity');
-    renderConfig([]);
-    characterState('待机');
-    updateHistory();
-  }
+  setConnection(false, thread?.session ? '继续会话' : '连接 Antigravity');
+  if (thread || !activeOptions.length) renderConfig([]);
+  characterState('待机');
+  updateHistory();
   promptInput.focus();
 }
 
@@ -4735,11 +6138,12 @@ document.addEventListener('click', (e) => {
 });
 byId('conn-pop-reconnect').addEventListener('click', () => { connPopover.hidden = true; void connectOrChoose(); });
 byId('conn-pop-disconnect').addEventListener('click', () => { connPopover.hidden = true; void window.harness.disconnect(current?.session || null).catch(notice); });
-byId('conn-pop-login').addEventListener('click', () => { connPopover.hidden = true; void window.harness.cliLogin().catch(notice); });
+byId('conn-pop-login').addEventListener('click', () => { connPopover.hidden = true; void openCliLoginDialog(); });
+byId('conn-pop-update').addEventListener('click', () => { connPopover.hidden = true; void triggerCliUpdate(true); });
 byId('conn-pop-eco').addEventListener('click', () => openEcoDialog('kernel'));
 
 byId('hero-connect-btn').addEventListener('click', () => void connectOrChoose());
-byId('hero-login-btn').addEventListener('click', () => void window.harness.cliLogin().catch(notice));
+byId('hero-login-btn').addEventListener('click', () => void openCliLoginDialog());
 
 // Starter cards on empty hero
 for (const card of document.querySelectorAll('.starter-card')) {
@@ -4811,16 +6215,49 @@ convMain.addEventListener('drop', async (e) => {
   e.preventDefault();
   dragDepth = 0;
   dropOverlay.hidden = true;
-  for (const f of [...(e.dataTransfer?.files ?? [])].slice(0, 6)) {
+  const guessKind = (ext) => {
+    if (ext === '.pdf') return 'pdf';
+    if (ext === '.svg') return 'svg';
+    if (ext === '.html' || ext === '.htm') return 'html';
+    if (ext === '.md' || ext === '.markdown') return 'markdown';
+    if (['.mp4', '.webm', '.mov', '.mkv', '.avi'].includes(ext)) return 'video';
+    if (['.wav', '.mp3', '.m4a', '.ogg', '.flac', '.aac'].includes(ext)) return 'audio';
+    if (['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.csv'].includes(ext)) return 'office';
+    if (['.zip', '.7z', '.rar', '.tar', '.gz'].includes(ext)) return 'archive';
+    if (['.psd', '.ai', '.fig', '.cmo3', '.moc3', '.can3', '.blend', '.fbx', '.obj', '.glb', '.gltf'].includes(ext)) return 'design';
+    return 'code';
+  };
+  for (const f of [...(e.dataTransfer?.files ?? [])].slice(0, 8)) {
+    const filePath = window.harness.getPathForFile?.(f) || f.path || '';
+    const dot = f.name.lastIndexOf('.');
+    const ext = dot >= 0 ? f.name.slice(dot).toLowerCase() : '';
     if (f.type.startsWith('image/')) {
       await addImageFile(f).catch(notice);
-    } else if (f.size <= 512 * 1024) {
-      try {
-        const text = await f.text();
-        if (!text.includes('\0')) {
-          addTextAttachment(f.name, `以下是拖入文件 \`${f.name}\` 的内容：\n\`\`\`\n${text.slice(0, 14000)}\n\`\`\``);
-        }
-      } catch {}
+      const last = attachments[attachments.length - 1];
+      if (last && last.type === 'image') { last.filePath = filePath; last.size = f.size; last.ext = ext; renderAttachments(); }
+    } else {
+      const kind = guessKind(ext);
+      const isTextLike = !['pdf', 'video', 'audio', 'office', 'archive', 'design'].includes(kind) && f.size <= 512 * 1024;
+      let embedded = '';
+      if (isTextLike) {
+        try {
+          const text = await f.text();
+          if (!text.includes('\0')) embedded = text.slice(0, 14000);
+        } catch {}
+      }
+      attachments.push({
+        id: crypto.randomUUID(),
+        type: embedded ? 'text' : 'file',
+        kind: embedded ? kind : (kind === 'code' ? 'binary' : kind),
+        ext,
+        label: f.name,
+        filePath,
+        size: f.size,
+        content: embedded
+          ? `以下是拖入文件 \`${filePath || f.name}\` 的内容：\n\`\`\`\n${embedded}\n\`\`\``
+          : `拖入文件 \`${filePath || f.name}\`（类型 ${ext || 'file'}，大小 ${formatBytes(f.size) || '未知'}），如需查看请使用 read_file 或对应工具读取。`
+      });
+      renderAttachments();
     }
   }
   promptInput.focus();
@@ -4922,6 +6359,7 @@ document.addEventListener('contextmenu', (e) => {
     const href = fileLink.dataset.href || fileLink.title || '';
     if (!href) return;
     openContextMenu(e.clientX, e.clientY, [
+      { label: '在右侧预览', action: () => openPreviewForFile(href) },
       { label: '在代码工作台打开', action: () => window.onMarkdownFileLink(href, 'workbench') },
       { label: '用系统默认程序打开', action: () => window.onMarkdownFileLink(href, 'external') },
       { label: '在资源管理器中定位', action: () => window.onMarkdownFileLink(href, 'reveal') },
@@ -4962,14 +6400,10 @@ document.addEventListener('contextmenu', (e) => {
       sel ? { label: '复制选中文本', action: () => copyText(sel) } : null,
       { label: '复制整条消息', action: () => copyText(raw) },
       {
-        label: sel ? '引用选中内容到输入框' : '引用此消息到输入框',
+        label: sel ? '引用选中内容' : '引用此消息',
         action: () => {
-          const quoteSrc = (sel || raw).trim().slice(0, 600);
-          const quoted = quoteSrc.split('\n').map((l) => '> ' + l).join('\n') + '\n\n';
-          promptInput.value = quoted + promptInput.value;
-          autoGrowPrompt();
-          refresh();
-          promptInput.focus();
+          const role = msgEl.classList.contains('user') ? 'user' : 'agent';
+          setComposerQuote(sel || raw, role);
         }
       }
     ]);
@@ -4993,7 +6427,7 @@ window.addEventListener('keydown', (event) => {
     closePopup();
     return;
   }
-  const popovers = [ctxMenuEl, sessionMenuEl, addCtxMenu, permModeMenu, connPopover];
+  const popovers = [ctxMenuEl, sessionMenuEl, addCtxMenu, permModeMenu, connPopover, byId('selection-bar')];
   const openPopover = popovers.find((el) => el && !el.hidden);
   if (openPopover) {
     event.preventDefault();
@@ -5020,7 +6454,7 @@ window.addEventListener('keydown', (event) => {
 
   const paint = () => {
     rafId = 0;
-    if (document.body.classList.contains('still') || document.body.classList.contains('resizing')) return;
+    if (document.body.classList.contains('still') || document.body.classList.contains('resizing') || document.body.classList.contains('no-cursor-glow')) return;
     document.documentElement.style.setProperty('--gx', lastX + 'px');
     document.documentElement.style.setProperty('--gy', lastY + 'px');
     document.body.classList.add('cursor-active');
@@ -5040,6 +6474,7 @@ window.addEventListener('keydown', (event) => {
   };
 
   window.addEventListener('pointermove', (e) => {
+    if (e.buttons & 1) return;
     lastX = e.clientX;
     lastY = e.clientY;
     lastTarget = e.target;
@@ -5052,8 +6487,49 @@ window.addEventListener('keydown', (event) => {
   });
 })();
 
+// Quote bar & text selection floating bar
+byId('quote-bar-clear')?.addEventListener('click', () => clearComposerQuote());
+(() => {
+  const selBar = byId('selection-bar');
+  const selCopyBtn = byId('selection-copy-btn');
+  const selQuoteBtn = byId('selection-quote-btn');
+  selBar?.addEventListener('mousedown', (e) => e.preventDefault());
+  selCopyBtn?.addEventListener('click', () => {
+    const text = window.getSelection()?.toString() || '';
+    if (!text.trim()) return;
+    copyText(text, '已复制选中文本');
+    selCopyBtn.textContent = '已复制';
+    setTimeout(() => { selCopyBtn.textContent = '复制'; hideSelectionBar(); }, 700);
+  });
+  selQuoteBtn?.addEventListener('click', () => {
+    const sel = window.getSelection();
+    const text = sel?.toString()?.trim() || '';
+    if (!text) return;
+    const anchorEl = sel.anchorNode?.nodeType === 1 ? sel.anchorNode : sel.anchorNode?.parentElement;
+    const msgEl = anchorEl?.closest?.('.message');
+    const role = msgEl?.classList.contains('user') ? 'user' : 'agent';
+    setComposerQuote(text, role);
+    sel.removeAllRanges();
+    hideSelectionBar();
+  });
+  document.addEventListener('mouseup', () => setTimeout(updateSelectionBar, 0));
+  document.addEventListener('selectionchange', () => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.toString().trim()) hideSelectionBar();
+  });
+  messages?.addEventListener('scroll', hideSelectionBar, { passive: true });
+})();
+
 // Global shortcuts
 window.addEventListener('keydown', (event) => {
+  if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'c') {
+    const active = document.activeElement;
+    const isEditable = active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT' || active.isContentEditable);
+    if (!isEditable) {
+      const selText = window.getSelection()?.toString() || '';
+      if (selText) copyText(selText);
+    }
+  }
   if (event.ctrlKey && event.key.toLowerCase() === 'k') {
     event.preventDefault();
     void openPalette();
@@ -5105,13 +6581,28 @@ const ready = Promise.all([
         updateQuotaCard();
       }
     } catch {}
+    void loadCustomSounds();
     void checkCliStatus();
     void refreshUsageStats(false);
-    if (ecosystem.cli?.autoConnect !== false) {
-      void connect('auto');
-    } else {
-      void syncRemoteSessions();
-    }
+    startLiveQuotaLoop();
+    // Read-only session list sync on startup, then restore & auto-connect the last active session over the warm ACP client (NEVER creating a phantom empty session)!
+    void (async () => {
+      const synced = await syncRemoteSessions();
+      if (ecosystem.cli?.autoConnect === false || current || connected || changing) return;
+      let lastSid = '';
+      try { lastSid = localStorage.getItem(LAST_SESSION_KEY) || ''; } catch {}
+      const list = synced?.length ? synced : remoteSessions;
+      const targetRemote = (lastSid && list.find((r) => r.session === lastSid)) || list[0] || null;
+      if (targetRemote) {
+        await openRemoteSession(targetRemote);
+        return;
+      }
+      const targetLocal = (lastSid && threads.find((t) => t.session === lastSid)) || threads.find((t) => t.session);
+      if (targetLocal) {
+        await openThread(targetLocal);
+        await connect('auto');
+      }
+    })();
   } else if (isLiveMode) {
     void refreshUsageStats(true);
   }
@@ -5254,7 +6745,21 @@ window.runSmoke = async () => {
   result.windowMaximizeToggle = maxClassOk && afterRestore === wasMax && document.body.classList.contains('maximized') === wasMax;
   notice('⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1m15s.');
   result.quotaAlertHighlight = !byId('notice').hidden && byId('notice').classList.contains('alert-warn') && byId('notice').textContent.includes('1m15s');
+  result.errorPoseOnAlert = byId('character').getAttribute('src').includes('error.webp')
+    && byId('character-state').textContent.includes('出错')
+    && byId('companion').classList.contains('error');
   notice('');
+  result.errorPoseClears = byId('character').getAttribute('src').includes('idle.webp')
+    && !byId('companion').classList.contains('error');
+  const histWarnNode = addMessage('agent', '⚠ There was a network issue connecting to the server, please try again.');
+  result.historyWarningHighlighted = histWarnNode.classList.contains('alert-warning');
+  startThinkingIndicator();
+  finishThinkingIndicator(true, { failed: true });
+  result.errorThoughtCardStyle = Boolean(thoughtNode?.classList.contains('error-glow') && !thoughtNode?.classList.contains('done-glow') && thoughtLabelEl?.textContent.includes('思考中断'));
+  thoughtNode?.remove();
+  resetThoughtState();
+  histWarnNode.closest('.message-wrap')?.remove();
+  result.loginDialogReady = Boolean(byId('cli-login-dialog') && byId('cli-login-code') && byId('cli-login-submit-btn'));
   await Promise.all([
     document.fonts.load('500 14px "Google Sans Flex"'),
     document.fonts.load('500 13px "Google Sans Code"')
@@ -5281,6 +6786,54 @@ window.runSmoke = async () => {
   promptInput.value = '';
   fillBtn?.click();
   result.interactiveQaCard = Boolean(qaHost.querySelector('.qa-card') && firstOpt?.classList.contains('selected') && promptInput.value.includes('[1] 方案 A'));
+  // Verify voice recorder UI + WAV encoder header + live countdown precision + distinct file/link/code colors
+  const wavTest = encodeWav16k([new Float32Array(1600)], 16000);
+  const wavHeader = String.fromCharCode(...wavTest.slice(0, 4)) + String.fromCharCode(...wavTest.slice(8, 12));
+  result.voiceControlsReady = Boolean(byId('voice-btn') && byId('voice-bar') && byId('voice-dl-bar') && wavHeader === 'RIFFWAVE' && (await window.harness.voiceStatus())?.available);
+  const styleHost = document.createElement('div');
+  styleHost.style.position = 'fixed';
+  styleHost.style.left = '-9999px';
+  document.body.append(styleHost);
+  window.renderMarkdown(styleHost, '查看 `README.md` 与 `const x = 1` 和 https://example.com\n```js\nconst y = 2;\n```');
+  const cFile = getComputedStyle(styleHost.querySelector('.md-file-link')).color;
+  const cLink = getComputedStyle(styleHost.querySelector('.md-link')).color;
+  const cCode = getComputedStyle(styleHost.querySelector('.md-inline-code')).color;
+  const cBlockBg = getComputedStyle(styleHost.querySelector('.md-code-block')).backgroundColor;
+  styleHost.remove();
+  result.distinctMarkdownVisuals = cFile !== cLink && cFile !== cCode && cLink !== cCode && Boolean(cBlockBg);
+  result.liveQuotaCountdown = fmtResetCountdown(new Date(Date.now() + 95000).toISOString()).includes('秒后重置');
+  // Verify cursor-glow toggle, dual sound toggles, desktop notify toggle, and right-side preview drawer
+  const glowCb = byId('cursor-glow-enabled');
+  glowCb.checked = false;
+  glowCb.dispatchEvent(new Event('input'));
+  const glowDisabledOk = document.body.classList.contains('no-cursor-glow');
+  glowCb.checked = true;
+  glowCb.dispatchEvent(new Event('input'));
+  const doneCb = byId('sound-done');
+  const attCb = byId('sound-attention');
+  const notifyCb = byId('desktop-notify');
+  doneCb.checked = false; doneCb.dispatchEvent(new Event('input'));
+  attCb.checked = false; attCb.dispatchEvent(new Event('input'));
+  notifyCb.checked = false; notifyCb.dispatchEvent(new Event('input'));
+  const soundToggleOk = appearance['sound-done'] === false && appearance['sound-attention'] === false && appearance['desktop-notify'] === false;
+  doneCb.checked = true; doneCb.dispatchEvent(new Event('input'));
+  attCb.checked = true; attCb.dispatchEvent(new Event('input'));
+  notifyCb.checked = true; notifyCb.dispatchEvent(new Event('input'));
+  result.soundAndCursorToggle = glowDisabledOk && !document.body.classList.contains('no-cursor-glow') && soundToggleOk && appearance['sound-done'] === true && appearance['sound-attention'] === true;
+  window.onMarkdownCodePreview('html', '<h1>Hello Preview</h1>');
+  const previewOpenOk = !byId('preview-pane').hidden && document.body.classList.contains('preview-open') && Boolean(byId('preview-body').querySelector('iframe'));
+  togglePreviewPane(false);
+  result.rightPreviewDrawer = previewOpenOk && byId('preview-pane').hidden;
+  // Verify switching away from an empty draft never creates a phantom "新会话" in the sidebar
+  await openThread(null);
+  current = { id: 'phantom-empty-check', session: 'phantom-sid', title: '新会话', directory, turns: [] };
+  connected = true;
+  saveActiveToSlot();
+  updateHistory();
+  const noPhantom = !byId('history').querySelector('[data-sid="phantom-empty-check"]') && !liveSlots.has('phantom-empty-check');
+  current = null;
+  connected = false;
+  result.noPhantomNewSessions = noPhantom;
   // Verify slash autocomplete preserves trailing text and lights up active command highlight
   promptInput.value = '/go 帮我优化布局';
   promptInput.setSelectionRange(3, 3);
@@ -5291,6 +6844,34 @@ window.runSmoke = async () => {
   // Verify "+ 新建会话" preserves unsent draft in the composer
   await openThread(null);
   result.newSessionKeepsDraft = promptInput.value === '/goal 帮我优化布局';
+  // Verify text selection + native copy + message quote workflow
+  const selMsg = addMessage('agent', 'Selectable copy check 123');
+  const selWrap = selMsg.closest('.message-wrap');
+  const selRange = document.createRange();
+  selRange.selectNodeContents(selMsg);
+  const domSel = window.getSelection();
+  domSel.removeAllRanges();
+  domSel.addRange(selRange);
+  const pickedText = domSel.toString().trim();
+  const hasQuoteBtn = [...(selWrap?.querySelectorAll('.msg-act-btn') || [])].some((b) => b.textContent === '引用');
+  result.textSelectable = getComputedStyle(selMsg).userSelect === 'text'
+    && pickedText.includes('Selectable copy check 123')
+    && hasQuoteBtn
+    && copyText(pickedText);
+  domSel.removeAllRanges();
+  selWrap?.remove();
+
+  setComposerQuote('Quoting this agent insight', 'agent', { focus: false });
+  const quoteBarVisible = !byId('quote-bar').hidden && byId('quote-bar-text').textContent.includes('Quoting this agent insight');
+  promptInput.value = '请进一步解释';
+  const qPayload = captureComposerPayload();
+  const qUserMsg = addMessage('user', qPayload?.displayText || '', [], [], qPayload?.quote || null);
+  result.messageQuoteWorks = quoteBarVisible
+    && Boolean(qPayload?.fullPrompt.includes('> Quoting this agent insight') && qPayload?.fullPrompt.includes('请进一步解释'))
+    && Boolean(qUserMsg.querySelector('.msg-quote-chip')?.textContent.includes('Quoting this agent insight'));
+  qUserMsg.closest('.message-wrap')?.remove();
+  clearComposerQuote();
+
   promptInput.value = '';
   refresh();
   return { passed: result.model === 'neon' && Object.entries(result).every(([key, value]) => key === 'model' || value === true), ...result };

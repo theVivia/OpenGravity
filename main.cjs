@@ -1,5 +1,6 @@
-const { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, net, screen, session: electronSession, shell } = require('electron');
+const { app, BrowserWindow, Menu, Notification, Tray, clipboard, dialog, ipcMain, nativeImage, net, screen, session: electronSession, shell } = require('electron');
 const fs = require('node:fs/promises');
+const fsSync = require('node:fs');
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
 const { execFile, spawn } = require('node:child_process');
@@ -10,21 +11,49 @@ const { EcosystemStore } = require('./ecosystem.cjs');
 const { WorkspaceTerminal } = require('./terminal.cjs');
 const community = require('./community.cjs');
 const { parseUsageJson } = require('./usage.cjs');
+const { LocalStreamingAsr } = require('./speech.cjs');
 
 const execFileAsync = promisify(execFile);
 
+const APP_USER_MODEL_ID = 'com.thevivia.hachimi';
 const page = path.join(__dirname, 'index.html');
 const appIcon = path.join(__dirname, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
 const smoke = process.argv.includes('--smoke-test');
 const liveTest = process.argv.includes('--live-test');
 const testing = smoke || liveTest;
 if (process.platform === 'win32' && !testing) {
-  app.setAppUserModelId('com.thevivia.opengravity');
+  app.setAppUserModelId(APP_USER_MODEL_ID);
 }
 if (testing) app.setPath('userData', path.join(app.getPath('temp'), liveTest ? 'hachimi-live' : 'hachimi-smoke'));
 
-let hasSingleInstanceLock = true;
-if (!testing) {
+function getWindowsLauncherExe() {
+  if (process.platform === 'win32' && !app.isPackaged) {
+    const custom = path.join(__dirname, 'node_modules', 'electron', 'dist', 'Hachimi.exe');
+    if (fsSync.existsSync(custom)) return custom;
+  }
+  return process.execPath;
+}
+
+let handedOff = false;
+if (
+  process.platform === 'win32' &&
+  !testing &&
+  !app.isPackaged &&
+  !process.argv.includes('--hachimi-handed-off') &&
+  path.basename(process.execPath).toLowerCase() === 'electron.exe'
+) {
+  const hachimiExe = getWindowsLauncherExe();
+  if (hachimiExe !== process.execPath) {
+    const forwardArgs = process.argv.slice(1).filter((a) => a !== '--hachimi-handed-off');
+    const args = forwardArgs.length ? [...forwardArgs, '--hachimi-handed-off'] : [__dirname, '--hachimi-handed-off'];
+    handedOff = true;
+    spawn(hachimiExe, args, { cwd: __dirname, detached: true, stdio: 'ignore' }).unref();
+    app.exit(0);
+  }
+}
+
+let hasSingleInstanceLock = !handedOff;
+if (!testing && !handedOff) {
   hasSingleInstanceLock = app.requestSingleInstanceLock();
   if (!hasSingleInstanceLock) {
     app.quit();
@@ -54,6 +83,10 @@ let connecting = false;
 let selectedDirectory;
 let ecosystem;
 let terminal;
+let speechAsr;
+let cliUpdateState = { status: 'idle', fromVersion: '', toVersion: '', checkedAt: 0, message: '' };
+let cliUpdatePromise = null;
+let activeLoginProc = null;
 
 function emit(type, data, sessionId = activeSessionId) {
   if (window && !window.isDestroyed()) window.webContents.send('acp:event', { type, data, sessionId });
@@ -79,6 +112,28 @@ function findIdleClient() {
     if (!conn.closed && !isClientBusy(conn)) return conn;
   }
   return null;
+}
+
+function countClientSessions(conn) {
+  let count = 0;
+  for (const entry of sessionPool.values()) {
+    if (entry.client === conn) count++;
+  }
+  return count;
+}
+
+function findReusableClient(cliKey) {
+  const candidates = [];
+  for (const conn of activeClients) {
+    if (!conn.closed && conn._cliKey === cliKey) candidates.push(conn);
+  }
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => {
+    const busyDiff = Number(isClientBusy(a)) - Number(isClientBusy(b));
+    if (busyDiff !== 0) return busyDiff;
+    return countClientSessions(a) - countClientSessions(b);
+  });
+  return candidates[0];
 }
 
 function closeAllClients() {
@@ -110,7 +165,8 @@ async function resolveProxyEnv(setting = 'auto') {
         const m = trimmed.match(/^(PROXY|HTTPS|SOCKS5|SOCKS4|SOCKS)\s+(\S+)$/i);
         if (m) {
           const scheme = m[1].toUpperCase().startsWith('SOCKS') ? 'socks5' : 'http';
-          proxyUrl = `${scheme}://${m[2]}`;
+          const host = m[2].replace(/^[a-z]+:\/\//i, '');
+          proxyUrl = `${scheme}://${host}`;
           break;
         }
       }
@@ -128,7 +184,9 @@ async function resolveProxyEnv(setting = 'auto') {
       ALL_PROXY: proxyUrl,
       http_proxy: proxyUrl,
       https_proxy: proxyUrl,
-      all_proxy: proxyUrl
+      all_proxy: proxyUrl,
+      NO_PROXY: '127.0.0.1,localhost,::1',
+      no_proxy: '127.0.0.1,localhost,::1'
     }
   };
 }
@@ -349,6 +407,13 @@ handle('shell:openInEditor', async (rawPath = null) => {
   return { launched: 'default', path: fsPath };
 });
 
+handle('app:copyText', (text = '') => {
+  const value = text == null ? '' : String(text);
+  if (!value) return false;
+  clipboard.writeText(value);
+  return true;
+});
+
 handle('app:showEditMenu', ({ hasSelection = false, isEditable = false } = {}) => {
   if (!window || window.isDestroyed()) return false;
   const template = [];
@@ -450,10 +515,146 @@ handle('cli:status', async () => {
     } catch {
       version = '已检测到可执行文件';
     }
-    return { installed: true, path: exe, version, proxyUrl };
+    return { installed: true, path: exe, version, proxyUrl, updateState: cliUpdateState };
   } catch (error) {
-    return { installed: false, path: '', version: '', proxyUrl, error: error.message };
+    return { installed: false, path: '', version: '', proxyUrl, error: error.message, updateState: cliUpdateState };
   }
+});
+
+async function readAgyVersion(exe) {
+  try {
+    const { stdout } = await execFileAsync(exe, ['--version'], { timeout: 5000, windowsHide: true });
+    return stdout.trim().split(/\r?\n/)[0] ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function emitCliUpdate(state) {
+  cliUpdateState = { ...state };
+  if (window && !window.isDestroyed()) window.webContents.send('cli:updateStatus', cliUpdateState);
+}
+
+async function ensureCliUpToDate({ force = false } = {}) {
+  if (testing) return cliUpdateState;
+  if (!force && cliUpdateState.checkedAt && Date.now() - cliUpdateState.checkedAt < 6 * 3600 * 1000 && cliUpdateState.status !== 'failed') {
+    return cliUpdateState;
+  }
+  if (cliUpdatePromise) return cliUpdatePromise;
+
+  cliUpdatePromise = (async () => {
+    const prevVersion = cliUpdateState.toVersion || cliUpdateState.fromVersion || '';
+    emitCliUpdate({ status: 'checking', fromVersion: prevVersion, toVersion: '', checkedAt: cliUpdateState.checkedAt, message: '正在检查 Antigravity CLI 更新…' });
+    try {
+      const eco = await ecosystem.get();
+      const exe = await findAgy(eco.cli.customPath);
+      const fromVersion = await readAgyVersion(exe);
+      const { env: proxyEnv } = await resolveProxyEnv(eco.cli.proxy);
+      const { stdout, stderr } = await execFileAsync(exe, ['update'], {
+        timeout: 25000,
+        windowsHide: true,
+        env: { ...process.env, ...proxyEnv }
+      });
+      const toVersion = await readAgyVersion(exe) || fromVersion;
+      const updated = Boolean(toVersion && fromVersion && toVersion !== fromVersion);
+      if (updated) {
+        for (const conn of [...activeClients]) {
+          if (!isClientBusy(conn)) {
+            try { conn.close(); } catch {}
+          }
+        }
+      }
+      const rawNote = [stdout, stderr].filter(Boolean).join('\n').trim().split(/\r?\n/).slice(-2).join(' ');
+      const next = {
+        status: updated ? 'updated' : 'up-to-date',
+        fromVersion,
+        toVersion,
+        checkedAt: Date.now(),
+        message: rawNote || (updated ? `已自动更新至 ${toVersion}` : `已是最新版本 ${toVersion}`)
+      };
+      emitCliUpdate(next);
+      return next;
+    } catch (error) {
+      const next = {
+        status: 'failed',
+        fromVersion: prevVersion,
+        toVersion: prevVersion,
+        checkedAt: Date.now(),
+        message: error?.message || '更新失败'
+      };
+      emitCliUpdate(next);
+      return next;
+    } finally {
+      cliUpdatePromise = null;
+    }
+  })();
+
+  return cliUpdatePromise;
+}
+
+handle('cli:update', () => ensureCliUpToDate({ force: true }));
+handle('cli:updateState', () => cliUpdateState);
+
+function emitLoginEvent(payload) {
+  if (window && !window.isDestroyed()) window.webContents.send('cli:loginEvent', payload);
+}
+
+function stopActiveLoginProc() {
+  if (activeLoginProc) {
+    try { activeLoginProc.kill(); } catch {}
+    activeLoginProc = null;
+  }
+}
+
+handle('cli:loginStart', async () => {
+  stopActiveLoginProc();
+  const eco = await ecosystem.get();
+  const exe = await findAgy(eco.cli.customPath);
+  const { env: proxyEnv } = await resolveProxyEnv(eco.cli.proxy);
+  const proc = spawn(exe, ['acp', '--login'], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    env: { ...process.env, ...proxyEnv }
+  });
+  activeLoginProc = proc;
+  let lastUrl = '';
+  const onChunk = (buf) => {
+    if (activeLoginProc !== proc) return;
+    const text = String(buf || '');
+    if (!text) return;
+    emitLoginEvent({ type: 'output', text });
+    const m = text.match(/https:\/\/[^\s"'<>]+/i);
+    if (m && m[0] !== lastUrl) {
+      lastUrl = m[0];
+      emitLoginEvent({ type: 'url', url: lastUrl });
+    }
+  };
+  proc.stdout.on('data', onChunk);
+  proc.stderr.on('data', onChunk);
+  proc.on('error', (error) => {
+    if (activeLoginProc === proc) activeLoginProc = null;
+    emitLoginEvent({ type: 'error', message: error?.message || '无法启动登录进程' });
+  });
+  proc.on('close', (code) => {
+    if (activeLoginProc === proc) activeLoginProc = null;
+    emitLoginEvent({ type: 'done', ok: code === 0, code });
+  });
+  return { started: true };
+});
+
+handle('cli:loginSubmitCode', (code) => {
+  const trimmed = String(code || '').trim();
+  if (!trimmed) throw new Error('请先粘贴授权码');
+  if (!activeLoginProc || activeLoginProc.killed || !activeLoginProc.stdin?.writable) {
+    throw new Error('登录会话尚未启动或已结束，请点击「重新发起登录」');
+  }
+  activeLoginProc.stdin.write(`${trimmed}\n`);
+  return { sent: true };
+});
+
+handle('cli:loginCancel', () => {
+  stopActiveLoginProc();
+  return true;
 });
 
 function launchWindowsPowerShell(script, env) {
@@ -476,7 +677,7 @@ function launchWindowsPowerShell(script, env) {
   ).unref();
 }
 
-handle('cli:login', async () => {
+const openExternalLogin = async () => {
   const eco = await ecosystem.get();
   const exe = await findAgy(eco.cli.customPath);
   const { env: proxyEnv } = await resolveProxyEnv(eco.cli.proxy);
@@ -487,7 +688,9 @@ handle('cli:login', async () => {
     spawn(exe, ['acp', '--login'], { detached: true, stdio: 'ignore', env: { ...process.env, ...proxyEnv } }).unref();
   }
   return true;
-});
+};
+handle('cli:login', openExternalLogin);
+handle('cli:loginExternal', openExternalLogin);
 
 handle('cli:install', async () => {
   const eco = await ecosystem.get();
@@ -515,36 +718,242 @@ handle('workspace:gitStatus', () => workspace.gitStatus(selectedDirectory));
 handle('workspace:searchFiles', (query) => workspace.searchFiles(selectedDirectory, query));
 handle('workspace:searchText', (query) => workspace.searchText(selectedDirectory, query));
 
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico']);
+const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.mkv', '.avi']);
+const AUDIO_EXTS = new Set(['.wav', '.mp3', '.m4a', '.ogg', '.flac', '.aac']);
+const DOC_EXTS = new Set(['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.csv']);
+const ARCHIVE_EXTS = new Set(['.zip', '.7z', '.rar', '.tar', '.gz']);
+const DESIGN_EXTS = new Set(['.psd', '.ai', '.fig', '.cmo3', '.moc3', '.can3', '.blend', '.fbx', '.obj', '.glb', '.gltf']);
+
+function mimeForExt(ext) {
+  const map = {
+    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.svg': 'image/svg+xml', '.ico': 'image/x-icon',
+    '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.mkv': 'video/x-matroska',
+    '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.flac': 'audio/flac', '.aac': 'audio/aac',
+    '.pdf': 'application/pdf'
+  };
+  return map[ext] || 'application/octet-stream';
+}
+
+function classifyFileKind(ext) {
+  if (ext === '.svg') return 'svg';
+  if (ext === '.html' || ext === '.htm') return 'html';
+  if (ext === '.md' || ext === '.markdown') return 'markdown';
+  if (ext === '.pdf') return 'pdf';
+  if (IMAGE_EXTS.has(ext)) return 'image';
+  if (VIDEO_EXTS.has(ext)) return 'video';
+  if (AUDIO_EXTS.has(ext)) return 'audio';
+  if (DOC_EXTS.has(ext)) return 'office';
+  if (ARCHIVE_EXTS.has(ext)) return 'archive';
+  if (DESIGN_EXTS.has(ext)) return 'design';
+  return 'file';
+}
+
 handle('context:pickFiles', async () => {
   const picked = await dialog.showOpenDialog(window, {
-    title: '选择要附加到对话的文件或图片',
+    title: '选择要附加到对话的文件（支持图片 / 文档 / PDF / 音视频 / 代码等）',
     properties: ['openFile', 'multiSelections']
   });
   if (picked.canceled || !picked.filePaths.length) return [];
   const results = [];
-  for (const fp of picked.filePaths.slice(0, 6)) {
+  for (const fp of picked.filePaths.slice(0, 8)) {
     const name = path.basename(fp);
     const ext = path.extname(fp).toLowerCase();
     const info = await fs.stat(fp).catch(() => null);
     if (!info || !info.isFile()) continue;
-    if (['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext) && info.size <= 15 * 1024 * 1024) {
+    const kind = classifyFileKind(ext);
+    const mime = mimeForExt(ext);
+    if (IMAGE_EXTS.has(ext) && info.size <= 15 * 1024 * 1024) {
       const buf = await fs.readFile(fp);
-      const mime = ext === '.jpg' ? 'image/jpeg' : `image/${ext.slice(1)}`;
       const b64 = buf.toString('base64');
-      results.push({ type: 'image', label: name, mimeType: mime, data: b64, previewUrl: `data:${mime};base64,${b64}` });
-    } else if (info.size <= 512 * 1024) {
+      results.push({ type: 'image', kind: 'image', ext, label: name, filePath: fp, size: info.size, mimeType: mime, data: b64, previewUrl: `data:${mime};base64,${b64}` });
+    } else if (kind === 'audio' && info.size <= 30 * 1024 * 1024) {
+      let previewUrl = '';
+      if (info.size <= 8 * 1024 * 1024) {
+        const buf = await fs.readFile(fp);
+        previewUrl = `data:${mime};base64,${buf.toString('base64')}`;
+      }
+      results.push({ type: 'file', kind: 'audio', ext, label: name, filePath: fp, size: info.size, mimeType: mime, previewUrl, content: `参考音频文件 \`${fp}\`（大小 ${Math.round(info.size / 1024)} KB）` });
+    } else if ((kind === 'video' || kind === 'pdf' || kind === 'office' || kind === 'archive' || kind === 'design') || info.size > 512 * 1024) {
+      results.push({
+        type: 'file',
+        kind,
+        ext,
+        label: name,
+        filePath: fp,
+        size: info.size,
+        mimeType: mime,
+        content: `附加文件 \`${fp}\`（类型 ${ext || 'file'}，大小 ${Math.round(info.size / 1024)} KB），如需查看请使用 read_file 或对应工具读取。`
+      });
+    } else {
       const buf = await fs.readFile(fp);
       if (!buf.includes(0)) {
         results.push({
           type: 'text',
+          kind: kind === 'file' ? 'code' : kind,
+          ext,
           label: name,
+          filePath: fp,
+          size: info.size,
           content: `以下是附加文件 \`${fp}\` 的内容：\n\`\`\`\n${buf.toString('utf8').slice(0, 14000)}\n\`\`\``
+        });
+      } else {
+        results.push({
+          type: 'file',
+          kind: 'binary',
+          ext,
+          label: name,
+          filePath: fp,
+          size: info.size,
+          mimeType: mime,
+          content: `附加二进制文件 \`${fp}\`（大小 ${Math.round(info.size / 1024)} KB）。`
         });
       }
     }
   }
   return results;
 });
+
+handle('preview:readFile', async (rawPath) => {
+  const { fsPath, isDir } = await resolveSafeLocalPath(rawPath);
+  const st = await fs.stat(fsPath);
+  const name = path.basename(fsPath);
+  const ext = path.extname(fsPath).toLowerCase();
+  let relative = '';
+  if (selectedDirectory) {
+    try {
+      const root = await fs.realpath(selectedDirectory);
+      const target = await fs.realpath(fsPath);
+      const rel = path.relative(root, target);
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) relative = rel.split(path.sep).join('/');
+    } catch {}
+  }
+  if (isDir) {
+    const entries = await fs.readdir(fsPath, { withFileTypes: true }).catch(() => []);
+    return { kind: 'dir', name, ext: '', fsPath, relative, size: st.size, mtime: st.mtimeMs, items: entries.slice(0, 120).map((e) => ({ name: e.name, isDir: e.isDirectory() })) };
+  }
+  const kind = classifyFileKind(ext);
+  const mimeType = mimeForExt(ext);
+  if (IMAGE_EXTS.has(ext)) {
+    if (st.size > 20 * 1024 * 1024) return { kind: 'binary', name, ext, fsPath, relative, size: st.size, mtime: st.mtimeMs, note: '图片超过 20 MB，请点外部打开查看' };
+    const buf = await fs.readFile(fsPath);
+    return { kind: 'image', name, ext, fsPath, relative, size: st.size, mtime: st.mtimeMs, mimeType, dataUrl: `data:${mimeType};base64,${buf.toString('base64')}` };
+  }
+  if (kind === 'video' || kind === 'audio') {
+    if (st.size <= 16 * 1024 * 1024) {
+      const buf = await fs.readFile(fsPath);
+      return { kind, name, ext, fsPath, relative, size: st.size, mtime: st.mtimeMs, mimeType, dataUrl: `data:${mimeType};base64,${buf.toString('base64')}` };
+    }
+    return { kind: 'binary', name, ext, fsPath, relative, size: st.size, mtime: st.mtimeMs, note: '媒体文件超过 16 MB，请点「外部打开」用系统播放器查看' };
+  }
+  if (kind === 'pdf') {
+    if (st.size <= 16 * 1024 * 1024) {
+      const buf = await fs.readFile(fsPath);
+      return { kind: 'pdf', name, ext, fsPath, relative, size: st.size, mtime: st.mtimeMs, mimeType, dataUrl: `data:application/pdf;base64,${buf.toString('base64')}` };
+    }
+    return { kind: 'binary', name, ext, fsPath, relative, size: st.size, mtime: st.mtimeMs, note: 'PDF 文件超过 16 MB，请点「外部打开」查看' };
+  }
+  if (st.size <= 512 * 1024) {
+    const buf = await fs.readFile(fsPath);
+    if (!buf.includes(0)) {
+      const text = buf.toString('utf8');
+      if (kind === 'html' || kind === 'svg' || kind === 'markdown') {
+        return { kind, name, ext, fsPath, relative, size: st.size, mtime: st.mtimeMs, text };
+      }
+      return { kind: 'code', name, ext, fsPath, relative, size: st.size, mtime: st.mtimeMs, lang: ext.replace(/^\./, '') || 'text', text };
+    }
+  }
+  return { kind: 'binary', name, ext, fsPath, relative, size: st.size, mtime: st.mtimeMs };
+});
+
+handle('app:notify', ({ title = 'Hachimi', body = '', sessionId = null } = {}) => {
+  if (testing || !Notification.isSupported()) return false;
+  const n = new Notification({
+    title: String(title || 'Hachimi').slice(0, 80),
+    body: String(body || '').slice(0, 220),
+    icon: process.platform === 'win32' ? appIcon : (appIconImage && !appIconImage.isEmpty() ? appIconImage : appIcon),
+    silent: true
+  });
+  n.on('click', () => {
+    if (window && !window.isDestroyed()) {
+      if (window.isMinimized()) window.restore();
+      window.show();
+      window.focus();
+      if (sessionId) window.webContents.send('notify:click', { sessionId });
+    }
+  });
+  n.show();
+  return true;
+});
+
+async function getSoundsDir() {
+  const dir = path.join(app.getPath('userData'), 'sounds');
+  await fs.mkdir(dir, { recursive: true });
+  return dir;
+}
+
+async function readSavedSoundSlot(slot) {
+  if (slot !== 'done' && slot !== 'attention') return null;
+  const dir = await getSoundsDir();
+  const metaPath = path.join(dir, `${slot}.json`);
+  try {
+    const meta = JSON.parse(await fs.readFile(metaPath, 'utf8'));
+    const audioPath = path.join(dir, meta.file);
+    const buf = await fs.readFile(audioPath);
+    return { name: meta.name || meta.file, dataUrl: `data:${meta.mimeType || 'audio/mpeg'};base64,${buf.toString('base64')}` };
+  } catch {
+    return null;
+  }
+}
+
+handle('sound:getAll', async () => ({
+  done: await readSavedSoundSlot('done'),
+  attention: await readSavedSoundSlot('attention')
+}));
+
+handle('sound:pick', async (slot) => {
+  if (slot !== 'done' && slot !== 'attention') throw new Error('无效的提示音槽位');
+  const picked = await dialog.showOpenDialog(window, {
+    title: slot === 'done' ? '选择任务完成提示音' : '选择需确认提示音',
+    properties: ['openFile'],
+    filters: [{ name: '音频文件', extensions: ['mp3', 'wav', 'ogg', 'm4a', 'webm', 'aac'] }]
+  });
+  if (picked.canceled || !picked.filePaths[0]) return null;
+  const src = picked.filePaths[0];
+  const st = await fs.stat(src);
+  if (st.size > 5 * 1024 * 1024) throw new Error('自定义提示音请小于 5 MB');
+  const ext = path.extname(src).toLowerCase() || '.mp3';
+  const mimeType = mimeForExt(ext);
+  const buf = await fs.readFile(src);
+  const dir = await getSoundsDir();
+  const fileName = `${slot}${ext}`;
+  await fs.writeFile(path.join(dir, fileName), buf);
+  await fs.writeFile(path.join(dir, `${slot}.json`), JSON.stringify({ file: fileName, name: path.basename(src), mimeType }), 'utf8');
+  return { name: path.basename(src), dataUrl: `data:${mimeType};base64,${buf.toString('base64')}` };
+});
+
+handle('sound:clear', async (slot) => {
+  if (slot !== 'done' && slot !== 'attention') return false;
+  const dir = await getSoundsDir();
+  const metaPath = path.join(dir, `${slot}.json`);
+  try {
+    const meta = JSON.parse(await fs.readFile(metaPath, 'utf8'));
+    if (meta?.file) await fs.unlink(path.join(dir, meta.file)).catch(() => {});
+  } catch {}
+  await fs.unlink(metaPath).catch(() => {});
+  return true;
+});
+
+handle('voice:status', () => speechAsr.getStatus());
+handle('voice:downloadModel', () => speechAsr.downloadModel(net.fetch.bind(net), (progress) => {
+  if (window && !window.isDestroyed()) window.webContents.send('voice:downloadProgress', progress);
+}));
+handle('voice:cancelDownload', () => { speechAsr.cancelDownload(); return true; });
+handle('voice:deleteModel', () => speechAsr.deleteModel());
+handle('voice:streamStart', () => speechAsr.startSession());
+handle('voice:streamChunk', (samples, sampleRate = 16000) => speechAsr.feedSamples(samples, sampleRate));
+handle('voice:streamFinish', () => speechAsr.finishSession());
+handle('voice:streamCancel', () => speechAsr.cancelSession());
 
 handle('context:pickFolder', async () => {
   const picked = await dialog.showOpenDialog(window, {
@@ -560,6 +969,19 @@ handle('context:pickFolder', async () => {
     label: path.basename(dir) + '/',
     content: `参考目录 \`${dir}\`，包含以下内容：\n\`\`\`\n${listing || '（空目录）'}\n\`\`\``
   };
+});
+
+handle('voice:saveAudio', async (base64Wav, durationSec = 0) => {
+  if (typeof base64Wav !== 'string' || !base64Wav.length || base64Wav.length > 22 * 1024 * 1024) {
+    throw new Error('语音数据无效或超过大小限制（15 MB）');
+  }
+  const buf = Buffer.from(base64Wav, 'base64');
+  const voiceDir = path.join(app.getPath('userData'), 'voice');
+  await fs.mkdir(voiceDir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const filePath = path.join(voiceDir, `voice-${stamp}.wav`);
+  await fs.writeFile(filePath, buf);
+  return { filePath, durationSec: Math.max(1, Math.round(Number(durationSec) || 0)), size: buf.length };
 });
 
 handle('terminal:run', (command) => terminal.run(command, selectedDirectory));
@@ -687,7 +1109,7 @@ let lastCloudQuota = null;
 
 async function fetchOfficialUsageQuota(force = false) {
   if (smoke) return { synced: false, smoke: true, groups: [], summary: {}, updatedAt: 0 };
-  if (!force && lastCloudQuota && Date.now() - lastCloudQuota.updatedAt < 15000) {
+  if (!force && lastCloudQuota && Date.now() - lastCloudQuota.updatedAt < 8000) {
     return lastCloudQuota;
   }
   if (usageFetchPromise) return usageFetchPromise;
@@ -729,7 +1151,14 @@ handle('acp:usageStats', (force = false) => fetchOfficialUsageQuota(Boolean(forc
 
 handle('acp:listSessions', async () => {
   if (smoke) return [];
-  const warm = findIdleClient() || [...activeClients].find((c) => !c.closed);
+  const eco = await ecosystem.get();
+  const executable = await findAgy(eco.cli.customPath);
+  const cliFlags = [];
+  if (eco.cli.skipPermissions) cliFlags.push('--dangerously-skip-permissions');
+  const args = ['acp', ...cliFlags, ...(eco.cli.extraArgs ?? [])];
+  const cliKey = JSON.stringify([executable, ...args]);
+
+  const warm = findReusableClient(cliKey) || findIdleClient() || [...activeClients].find((c) => !c.closed);
   if (warm) {
     try {
       const res = await warm.request('session/list', {}, 15000);
@@ -738,17 +1167,28 @@ handle('acp:listSessions', async () => {
       return [];
     }
   }
-  const eco = await ecosystem.get();
-  const executable = await findAgy(eco.cli.customPath);
   const { env: proxyEnv } = await resolveProxyEnv(eco.cli.proxy);
   const cwd = selectedDirectory || app.getPath('home');
-  const temp = new AcpClient(executable, ['acp'], cwd, proxyEnv);
+  const conn = new AcpClient(executable, args, cwd, proxyEnv);
+  conn._cliKey = cliKey;
+  activeClients.add(conn);
+  attachClientEvents(conn);
   try {
-    await temp.initialize();
-    const res = await temp.request('session/list', {}, 15000);
+    const info = await conn.initialize();
+    const rawName = info?.agentInfo?.title ?? info?.agentInfo?.name ?? 'Antigravity';
+    agentMeta = {
+      name: rawName.replace(/\s*ACP\s*Server$/i, '').trim() || 'Antigravity',
+      version: info?.agentInfo?.version ?? '',
+      supportsImage: Boolean(info?.agentCapabilities?.promptCapabilities?.image),
+      canList: Boolean(info?.agentCapabilities?.sessionCapabilities?.list),
+      canAppendPrompt: Boolean(info?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append)
+    };
+    const res = await conn.request('session/list', {}, 15000);
     return filterAndFormatRemoteSessions(res?.sessions);
-  } finally {
-    temp.close();
+  } catch {
+    activeClients.delete(conn);
+    try { conn.close(); } catch {}
+    return [];
   }
 });
 
@@ -844,11 +1284,9 @@ function attachClientEvents(connection) {
   });
 }
 
-handle('acp:connect', async (previousSession, previousDirectory, mode = 'auto', skipReplay = false) => {
-  if (connecting) throw new Error('正在建立连接，请稍候');
-
-  // Instant reattach if this session is already live in our multi-session pool (even while running!)
-  if (previousSession && sessionPool.has(previousSession)) {
+async function connectAcpSession(previousSession, previousDirectory, mode = 'auto', skipReplay = false, { bypassPool = false } = {}) {
+  // Instant reattach if this session is already live in our multi-session pool (even while running or while another connect is in flight!)
+  if (!bypassPool && previousSession && sessionPool.has(previousSession)) {
     const existing = sessionPool.get(previousSession);
     if (existing?.client && !existing.client.closed) {
       activeSessionId = existing.sessionId;
@@ -870,6 +1308,8 @@ handle('acp:connect', async (previousSession, previousDirectory, mode = 'auto', 
     sessionPool.delete(previousSession);
   }
 
+  if (connecting) throw new Error('正在建立连接，请稍候');
+
   let targetDir = selectedDirectory;
   if (typeof previousDirectory === 'string' && path.isAbsolute(previousDirectory)) {
     if (await fs.stat(previousDirectory).then((item) => item.isDirectory(), () => false)) {
@@ -884,31 +1324,35 @@ handle('acp:connect', async (previousSession, previousDirectory, mode = 'auto', 
   let reused = false;
   try {
     const eco = await ecosystem.get();
+    if (!smoke && !cliUpdateState.checkedAt) {
+      await Promise.race([
+        ensureCliUpToDate(),
+        new Promise((resolve) => setTimeout(resolve, 12000))
+      ]);
+    }
     const mcpServers = smoke ? [] : await ecosystem.getAcpMcpServers();
 
-    // Reuse an idle warm ACP process when available; if all existing clients are busy running background tasks,
-    // spawn a fresh independent ACP process so projects/sessions never block each other!
-    const idle = !smoke && (mode === 'load' || mode === 'new') ? findIdleClient() : null;
-    if (idle) {
-      connection = idle;
-      reused = true;
-    } else {
-      const executable = smoke ? process.execPath : await findAgy(eco.cli.customPath);
-      const cliFlags = [];
-      if (eco.cli.skipPermissions) cliFlags.push('--dangerously-skip-permissions');
-      const args = smoke
-        ? [path.join(__dirname, 'test', 'fixture.cjs')]
-        : ['acp', ...cliFlags, ...(eco.cli.extraArgs ?? [])];
+    const executable = smoke ? process.execPath : await findAgy(eco.cli.customPath);
+    const cliFlags = [];
+    if (eco.cli.skipPermissions) cliFlags.push('--dangerously-skip-permissions');
+    const args = smoke
+      ? [path.join(__dirname, 'test', 'fixture.cjs')]
+      : ['acp', ...cliFlags, ...(eco.cli.extraArgs ?? [])];
+    const cliKey = JSON.stringify([executable, ...args]);
+
+    const spawnFreshClient = async () => {
       if (smoke) process.env.ELECTRON_RUN_AS_NODE = '1';
       const { env: proxyEnv } = smoke ? { env: {} } : await resolveProxyEnv(eco.cli.proxy);
+      let conn;
       try {
-        connection = new AcpClient(executable, args, targetDir, proxyEnv);
-        activeClients.add(connection);
-        attachClientEvents(connection);
+        conn = new AcpClient(executable, args, targetDir, proxyEnv);
+        conn._cliKey = cliKey;
+        activeClients.add(conn);
+        attachClientEvents(conn);
       } finally {
         if (smoke) delete process.env.ELECTRON_RUN_AS_NODE;
       }
-      const info = await connection.initialize();
+      const info = await conn.initialize();
       if (info.protocolVersion !== 1) throw new Error(`当前客户端无法使用 ACP v${info.protocolVersion}`);
       const rawName = info.agentInfo?.title ?? info.agentInfo?.name ?? 'Antigravity';
       agentMeta = {
@@ -918,39 +1362,66 @@ handle('acp:connect', async (previousSession, previousDirectory, mode = 'auto', 
         canList: Boolean(info.agentCapabilities?.sessionCapabilities?.list),
         canAppendPrompt: Boolean(info.agentCapabilities?._meta?.antigravity?.systemPrompt?.append)
       };
+      return conn;
+    };
+
+    const openSessionOn = async (conn) => {
+      const setup = { cwd: targetDir, mcpServers };
+      if (!smoke && eco.cli.systemPrompt?.trim() && agentMeta.canAppendPrompt) {
+        setup._meta = { antigravity: { systemPrompt: { append: eco.cli.systemPrompt.trim() } } };
+      }
+      if (previousSession && mode === 'load') {
+        replayedCounts.set(previousSession, 0);
+        if (skipReplay) suppressReplaySessions.add(previousSession);
+        let res;
+        try {
+          res = await conn.request('session/load', { ...setup, sessionId: previousSession }, 45000);
+        } finally {
+          suppressReplaySessions.delete(previousSession);
+        }
+        if (!skipReplay && (replayedCounts.get(previousSession) || 0) === 0) {
+          const localHistory = await loadLocalAntigravityTranscript(previousSession);
+          for (const msg of localHistory) {
+            const updateType = msg.role === 'user'
+              ? 'user_message_chunk'
+              : msg.role === 'thought'
+                ? 'agent_thought_chunk'
+                : 'agent_message_chunk';
+            emit('update', {
+              sessionUpdate: updateType,
+              content: { type: 'text', text: msg.text }
+            }, previousSession);
+          }
+        }
+        return res;
+      }
+      if (previousSession) {
+        return conn.request('session/resume', { ...setup, sessionId: previousSession }, 45000);
+      }
+      return conn.request('session/new', setup, 45000);
+    };
+
+    // Reuse an already-authenticated warm ACP process for all modes when available
+    // (agy acp multiplexes concurrent sessions on separate goroutines cleanly).
+    const warm = (!smoke && !bypassPool) ? findReusableClient(cliKey) : null;
+    if (warm) {
+      connection = warm;
+      reused = true;
+    } else {
+      connection = await spawnFreshClient();
     }
 
-    const setup = { cwd: targetDir, mcpServers };
-    if (!smoke && eco.cli.systemPrompt?.trim() && agentMeta.canAppendPrompt) {
-      setup._meta = { antigravity: { systemPrompt: { append: eco.cli.systemPrompt.trim() } } };
-    }
     let result;
-    if (previousSession && mode === 'load') {
-      replayedCounts.set(previousSession, 0);
-      if (skipReplay) suppressReplaySessions.add(previousSession);
-      try {
-        result = await connection.request('session/load', { ...setup, sessionId: previousSession }, 45000);
-      } finally {
-        suppressReplaySessions.delete(previousSession);
+    try {
+      result = await openSessionOn(connection);
+    } catch (error) {
+      if (reused && /ACP 已断开|ACP 已退出|ACP 请求超时|timeout/i.test(error?.message || '')) {
+        reused = false;
+        connection = await spawnFreshClient();
+        result = await openSessionOn(connection);
+      } else {
+        throw error;
       }
-      if (!skipReplay && (replayedCounts.get(previousSession) || 0) === 0) {
-        const localHistory = await loadLocalAntigravityTranscript(previousSession);
-        for (const msg of localHistory) {
-          const updateType = msg.role === 'user'
-            ? 'user_message_chunk'
-            : msg.role === 'thought'
-              ? 'agent_thought_chunk'
-              : 'agent_message_chunk';
-          emit('update', {
-            sessionUpdate: updateType,
-            content: { type: 'text', text: msg.text }
-          }, previousSession);
-        }
-      }
-    } else if (previousSession) {
-      result = await connection.request('session/resume', { ...setup, sessionId: previousSession }, 30000);
-    } else {
-      result = await connection.request('session/new', setup, 30000);
     }
     const sid = result.sessionId ?? previousSession;
     if (!sid) throw new Error('Antigravity 没有返回会话');
@@ -1010,13 +1481,91 @@ handle('acp:connect', async (previousSession, previousDirectory, mode = 'auto', 
       activeClients.delete(connection);
       try { connection.close(); } catch {}
     }
+    if (/tls handshake timeout|network|timeout|超时|econnreset|etimedout/i.test(error.message || '')) {
+      throw new Error(`网络或代理握手超时（账号登录状态未失效），请点右侧「↻ 重置连接并重试」或检查代理节点：\n${error.message}`);
+    }
     if (error.code === -32000 || /auth|login|sign.in|credential/i.test(error.message)) {
-      throw new Error(`${error.message}\n请点击顶栏「登录 Antigravity」或在终端运行 agy acp --login 登录自己的账号。`);
+      throw new Error(`${error.message}\n请点击顶栏「登录 / 切换账号」或在终端运行 agy acp --login 登录自己的账号。`);
     }
     throw error;
   } finally {
     connecting = false;
   }
+}
+
+handle('acp:connect', (previousSession, previousDirectory, mode = 'auto', skipReplay = false) =>
+  connectAcpSession(previousSession, previousDirectory, mode, skipReplay)
+);
+
+handle('acp:diagnostics', async (targetSessionId = null) => {
+  const eco = await ecosystem.get();
+  const { proxyUrl } = await resolveProxyEnv(eco.cli.proxy);
+  const sid = targetSessionId || activeSessionId;
+  const entry = sid ? sessionPool.get(sid) : null;
+  const client = entry?.client || [...activeClients].find((c) => !c.closed) || null;
+  const stderr = client && typeof client.getRecentStderr === 'function' ? client.getRecentStderr(25) : [];
+
+  let logFile = '';
+  let logLines = [];
+  try {
+    const logDir = path.join(app.getPath('home'), '.gemini', 'antigravity-cli', 'log');
+    const names = await fs.readdir(logDir);
+    const acpLogs = [];
+    for (const name of names) {
+      if (!/^acp-server-.*\.log$/i.test(name)) continue;
+      const full = path.join(logDir, name);
+      const st = await fs.stat(full).catch(() => null);
+      if (st?.isFile()) acpLogs.push({ full, mtime: st.mtimeMs });
+    }
+    acpLogs.sort((a, b) => b.mtime - a.mtime);
+    if (acpLogs.length) {
+      logFile = acpLogs[0].full;
+      const raw = await fs.readFile(logFile, 'utf8');
+      const lines = raw.split(/\r?\n/);
+      const matched = lines.filter((l) => /^(?:E|W)\d{4}\s|TLS|timeout|failed|attempt|network/i.test(l));
+      logLines = (matched.length ? matched : lines.filter(Boolean)).slice(-30);
+    }
+  } catch {}
+
+  return {
+    proxyUrl: proxyUrl || '(direct)',
+    cliVersion: cliUpdateState.toVersion || cliUpdateState.fromVersion || '',
+    stderr,
+    logFile,
+    logLines
+  };
+});
+
+handle('acp:resetAndReconnect', async (sessionId = null, targetDirectory = null) => {
+  const sid = sessionId || activeSessionId;
+  if (sid && sessionPool.has(sid)) {
+    const entry = sessionPool.get(sid);
+    if (entry && !entry.busy) {
+      sessionPool.delete(sid);
+      const client = entry.client;
+      let shared = false;
+      for (const other of sessionPool.values()) {
+        if (other.client === client) { shared = true; break; }
+      }
+      if (!shared && client && !client.closed) {
+        activeClients.delete(client);
+        try { client.close(); } catch {}
+      }
+    }
+  }
+  for (const conn of [...activeClients]) {
+    if (!isClientBusy(conn)) {
+      let hasBusy = false;
+      for (const e of sessionPool.values()) {
+        if (e.client === conn && e.busy) { hasBusy = true; break; }
+      }
+      if (!hasBusy) {
+        activeClients.delete(conn);
+        try { conn.close(); } catch {}
+      }
+    }
+  }
+  return connectAcpSession(sid, targetDirectory, 'auto', true, { bypassPool: true });
 });
 
 handle('acp:disconnect', (targetSessionId = null) => {
@@ -1162,6 +1711,7 @@ function cancelRunningTasks() {
     } catch {}
   }
   try { terminal?.kill(); } catch {}
+  stopActiveLoginProc();
 }
 
 function quitCompletely() {
@@ -1185,21 +1735,49 @@ function restartApp() {
   tray = null;
   setTimeout(() => {
     closeAllClients();
-    app.relaunch();
+    const relaunchExe = getWindowsLauncherExe();
+    if (process.platform === 'win32' && !app.isPackaged) {
+      app.relaunch({ execPath: relaunchExe, args: [__dirname, '--hachimi-handed-off'] });
+    } else {
+      app.relaunch();
+    }
     app.exit(0);
   }, 150);
 }
 
+function getAppRelaunchCommand() {
+  const exe = getWindowsLauncherExe();
+  return app.isPackaged ? `"${exe}"` : `"${exe}" "${__dirname}"`;
+}
+
+function applyWindowIdentity(target = window) {
+  if (!target || target.isDestroyed()) return;
+  try {
+    target.setIcon(process.platform === 'win32' ? appIcon : (appIconImage && !appIconImage.isEmpty() ? appIconImage : appIcon));
+  } catch {}
+  if (process.platform === 'win32' && !testing && typeof target.setAppDetails === 'function') {
+    try {
+      target.setAppDetails({
+        appId: APP_USER_MODEL_ID,
+        appIconPath: appIcon,
+        appIconIndex: 0,
+        relaunchCommand: getAppRelaunchCommand(),
+        relaunchDisplayName: 'Hachimi'
+      });
+    } catch {}
+  }
+}
+
 function createTray() {
   if (testing || tray) return;
-  const img = appIconImage || nativeImage.createFromPath(appIcon);
-  tray = new Tray(img.isEmpty() ? appIcon : img);
+  tray = new Tray(process.platform === 'win32' ? appIcon : (appIconImage && !appIconImage.isEmpty() ? appIconImage : appIcon));
   tray.setToolTip('Hachimi');
   const showWindow = () => {
     if (!window || window.isDestroyed()) return;
-    if (appIconImage && !appIconImage.isEmpty()) window.setIcon(appIconImage);
+    applyWindowIdentity(window);
     if (window.isMinimized()) window.restore();
     window.show();
+    applyWindowIdentity(window);
     window.focus();
   };
   const menu = Menu.buildFromTemplate([
@@ -1251,9 +1829,16 @@ if (testing || hasSingleInstanceLock) {
   app.whenReady().then(async () => {
     app.setName('Hachimi');
     appIconImage = nativeImage.createFromPath(appIcon);
+    electronSession.defaultSession.setPermissionCheckHandler((wc, permission) => (
+      permission === 'media' && wc === window?.webContents
+    ));
+    electronSession.defaultSession.setPermissionRequestHandler((wc, permission, callback) => {
+      callback(permission === 'media' && wc === window?.webContents);
+    });
     ecosystem = new EcosystemStore(app.getPath('userData'));
     await ecosystem.load();
     terminal = new WorkspaceTerminal(emitTerminal);
+    speechAsr = new LocalStreamingAsr(app.getPath('userData'));
     const winState = await loadWindowState();
     lastNormalBounds = { x: winState.x, y: winState.y, width: winState.width, height: winState.height };
 
@@ -1269,7 +1854,7 @@ if (testing || hasSingleInstanceLock) {
       maximizable: true,
       thickFrame: true,
       title: 'Hachimi',
-      icon: appIconImage.isEmpty() ? appIcon : appIconImage,
+      icon: process.platform === 'win32' ? appIcon : (appIconImage.isEmpty() ? appIcon : appIconImage),
       frame: false,
       show: false,
       backgroundColor: '#090910',
@@ -1281,13 +1866,17 @@ if (testing || hasSingleInstanceLock) {
         backgroundThrottling: !testing
       }
     });
-    if (!appIconImage.isEmpty()) window.setIcon(appIconImage);
+    applyWindowIdentity(window);
     window.once('ready-to-show', () => {
       if (testing || !window || window.isDestroyed()) return;
-      if (!appIconImage.isEmpty()) window.setIcon(appIconImage);
+      applyWindowIdentity(window);
       if (winState.maximized) window.maximize();
       window.show();
+      applyWindowIdentity(window);
+      setTimeout(() => applyWindowIdentity(window), 200);
     });
+    window.on('show', () => { if (!testing) applyWindowIdentity(window); });
+    window.on('restore', () => { if (!testing) applyWindowIdentity(window); });
     createTray();
     let saveTimer = null;
     const scheduleSaveBounds = () => {
@@ -1325,6 +1914,7 @@ if (testing || hasSingleInstanceLock) {
     window.webContents.on('will-navigate', (event) => event.preventDefault());
     await window.loadFile(page);
     if (testing) await runSmoke();
+    else void ensureCliUpToDate();
   }).catch(async (error) => {
     if (testing) await fs.writeFile(path.join(app.getPath('userData'), 'smoke.json'), JSON.stringify({ error: error.message }));
     else dialog.showErrorBox('Hachimi', error.message);

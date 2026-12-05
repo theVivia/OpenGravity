@@ -1,6 +1,7 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('harness', {
+  getPathForFile: (file) => { try { return webUtils.getPathForFile(file) || ''; } catch { return ''; } },
   winMinimize: () => ipcRenderer.invoke('win:minimize'),
   winMaximize: () => ipcRenderer.invoke('win:maximize'),
   winClose: () => ipcRenderer.invoke('win:close'),
@@ -18,10 +19,21 @@ contextBridge.exposeInMainWorld('harness', {
   openInTerminal: (targetDir) => ipcRenderer.invoke('shell:openInTerminal', targetDir),
   openInEditor: (targetPath) => ipcRenderer.invoke('shell:openInEditor', targetPath),
   showEditMenu: (opts) => ipcRenderer.invoke('app:showEditMenu', opts),
+  copyText: (text) => ipcRenderer.invoke('app:copyText', text),
 
   cliStatus: () => ipcRenderer.invoke('cli:status'),
+  cliUpdate: () => ipcRenderer.invoke('cli:update'),
+  cliUpdateState: () => ipcRenderer.invoke('cli:updateState'),
+  subscribeCliUpdate: (handler) => ipcRenderer.on('cli:updateStatus', (_e, data) => handler(data)),
   cliLogin: () => ipcRenderer.invoke('cli:login'),
+  cliLoginStart: () => ipcRenderer.invoke('cli:loginStart'),
+  cliLoginSubmitCode: (code) => ipcRenderer.invoke('cli:loginSubmitCode', code),
+  cliLoginCancel: () => ipcRenderer.invoke('cli:loginCancel'),
+  cliLoginExternal: () => ipcRenderer.invoke('cli:loginExternal'),
+  subscribeCliLogin: (handler) => ipcRenderer.on('cli:loginEvent', (_e, data) => handler(data)),
   cliInstall: () => ipcRenderer.invoke('cli:install'),
+  acpDiagnostics: (sessionId) => ipcRenderer.invoke('acp:diagnostics', sessionId),
+  resetAndReconnect: (sessionId, directory) => ipcRenderer.invoke('acp:resetAndReconnect', sessionId, directory),
 
   listFiles: (path) => ipcRenderer.invoke('workspace:list', path),
   readFile: (path) => ipcRenderer.invoke('workspace:read', path),
@@ -35,6 +47,22 @@ contextBridge.exposeInMainWorld('harness', {
   searchText: (query) => ipcRenderer.invoke('workspace:searchText', query),
   pickContextFiles: () => ipcRenderer.invoke('context:pickFiles'),
   pickContextFolder: () => ipcRenderer.invoke('context:pickFolder'),
+  previewFile: (rawPath) => ipcRenderer.invoke('preview:readFile', rawPath),
+  saveVoiceAudio: (base64Wav, durationSec) => ipcRenderer.invoke('voice:saveAudio', base64Wav, durationSec),
+  voiceStatus: () => ipcRenderer.invoke('voice:status'),
+  voiceDownloadModel: () => ipcRenderer.invoke('voice:downloadModel'),
+  voiceCancelDownload: () => ipcRenderer.invoke('voice:cancelDownload'),
+  voiceDeleteModel: () => ipcRenderer.invoke('voice:deleteModel'),
+  voiceStreamStart: () => ipcRenderer.invoke('voice:streamStart'),
+  voiceStreamChunk: (samples, sampleRate) => ipcRenderer.invoke('voice:streamChunk', samples, sampleRate),
+  voiceStreamFinish: () => ipcRenderer.invoke('voice:streamFinish'),
+  voiceStreamCancel: () => ipcRenderer.invoke('voice:streamCancel'),
+  subscribeVoiceDownload: (handler) => ipcRenderer.on('voice:downloadProgress', (_e, p) => handler(p)),
+  notify: (payload) => ipcRenderer.invoke('app:notify', payload),
+  subscribeNotifyClick: (handler) => ipcRenderer.on('notify:click', (_e, data) => handler(data)),
+  getCustomSounds: () => ipcRenderer.invoke('sound:getAll'),
+  pickCustomSound: (slot) => ipcRenderer.invoke('sound:pick', slot),
+  clearCustomSound: (slot) => ipcRenderer.invoke('sound:clear', slot),
 
   runCommand: (command) => ipcRenderer.invoke('terminal:run', command),
   killCommand: () => ipcRenderer.invoke('terminal:kill'),

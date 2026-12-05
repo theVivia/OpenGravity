@@ -14,11 +14,14 @@
     "open-source"
   ],
   "scripts": {
-    "start": "electron .",
-    "test": "node --test test/acp.test.cjs test/workspace.test.cjs test/ecosystem.test.cjs test/community.test.cjs test/markdown.test.cjs test/terminal.test.cjs test/usage.test.cjs",
+    "start": "node scripts/launch.cjs",
+    "test": "node --test test/acp.test.cjs test/workspace.test.cjs test/ecosystem.test.cjs test/community.test.cjs test/markdown.test.cjs test/terminal.test.cjs test/usage.test.cjs test/speech.test.cjs test/icon.test.cjs",
     "smoke": "electron . --smoke-test"
   },
   "devDependencies": {
     "electron": "45.6.0"
+  },
+  "dependencies": {
+    "sherpa-onnx-node": "^2.0.3"
   }
 }

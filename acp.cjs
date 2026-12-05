@@ -8,6 +8,7 @@ class AcpClient extends EventEmitter {
     this.nextId = 0;
     this.pending = new Map();
     this.permissions = new Map();
+    this.stderrLines = [];
     this.process = spawn(executable, args, {
       cwd,
       windowsHide: true,
@@ -16,10 +17,20 @@ class AcpClient extends EventEmitter {
     });
     this.lines = createInterface({ input: this.process.stdout });
     this.lines.on('line', (line) => this.receive(line));
-    this.process.stderr.resume();
+    this.stderrLinesReader = createInterface({ input: this.process.stderr });
+    this.stderrLinesReader.on('line', (line) => {
+      const trimmed = String(line || '').trim();
+      if (!trimmed) return;
+      this.stderrLines.push(trimmed);
+      if (this.stderrLines.length > 40) this.stderrLines.shift();
+    });
     this.process.on('error', (error) => this.end(error));
     this.process.stdin.on('error', (error) => this.end(error));
     this.process.on('exit', (code) => this.end(new Error(`ACP 已退出（${code ?? '终止'}）`)));
+  }
+
+  getRecentStderr(limit = 25) {
+    return this.stderrLines.slice(-limit);
   }
 
   send(message) {
