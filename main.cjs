@@ -17,7 +17,15 @@ const execFileAsync = promisify(execFile);
 
 const APP_USER_MODEL_ID = 'com.thevivia.hachimi';
 const page = path.join(__dirname, 'index.html');
-const appIcon = path.join(__dirname, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
+function resolveAppIconPath() {
+  const fileName = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
+  if (app.isPackaged) {
+    const resIcon = path.join(process.resourcesPath, fileName);
+    if (fsSync.existsSync(resIcon)) return resIcon;
+  }
+  return path.join(__dirname, 'assets', fileName);
+}
+const appIcon = resolveAppIconPath();
 const smoke = process.argv.includes('--smoke-test');
 const liveTest = process.argv.includes('--live-test');
 const testing = smoke || liveTest;

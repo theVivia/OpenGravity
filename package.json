@@ -1,7 +1,7 @@
 {
   "name": "hachimi",
   "productName": "Hachimi",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Open-source community desktop workbench powered by the official Antigravity ACP CLI with zero-server GitHub ecosystem.",
   "license": "MIT",
   "main": "main.cjs",
@@ -16,10 +16,87 @@
   "scripts": {
     "start": "node scripts/launch.cjs",
     "test": "node --test test/acp.test.cjs test/workspace.test.cjs test/ecosystem.test.cjs test/community.test.cjs test/markdown.test.cjs test/terminal.test.cjs test/usage.test.cjs test/speech.test.cjs test/icon.test.cjs",
-    "smoke": "electron . --smoke-test"
+    "smoke": "electron . --smoke-test",
+    "dist:win": "electron-builder --win --x64"
+  },
+  "build": {
+    "appId": "com.thevivia.hachimi",
+    "productName": "Hachimi",
+    "copyright": "Copyright © 2026 Vivia",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "renderer.js",
+      "markdown.js",
+      "acp.cjs",
+      "workspace.cjs",
+      "ecosystem.cjs",
+      "community.cjs",
+      "terminal.cjs",
+      "usage.cjs",
+      "speech.cjs",
+      "index.html",
+      "style.css",
+      "package.json",
+      "assets/**/*",
+      "!assets/user/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "assets/icon.ico",
+        "to": "icon.ico"
+      },
+      {
+        "from": "assets/icon.png",
+        "to": "icon.png"
+      }
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/sherpa-onnx-node/**",
+      "node_modules/sherpa-onnx-win-x64/**"
+    ],
+    "win": {
+      "icon": "assets/icon.ico",
+      "executableName": "Hachimi",
+      "signAndEditExecutable": true,
+      "artifactName": "Hachimi-${version}-win-x64-portable.${ext}",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Hachimi",
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
+      "installerHeaderIcon": "assets/icon.ico",
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "Hachimi-Setup-${version}-win-x64.${ext}"
+    }
   },
   "devDependencies": {
-    "electron": "45.6.0"
+    "electron": "45.6.0",
+    "electron-builder": "^26.18.0"
   },
   "dependencies": {
     "sherpa-onnx-node": "^2.0.3"
