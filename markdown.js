@@ -500,11 +500,17 @@
         copyBtn.className = 'md-copy-btn';
         copyBtn.textContent = '复制代码';
         copyBtn.addEventListener?.('click', () => {
+          const markCopied = () => {
+            copyBtn.textContent = '已复制';
+            setTimeout(() => { copyBtn.textContent = '复制代码'; }, 1400);
+          };
+          if (typeof window !== 'undefined' && typeof window.harness?.copyText === 'function') {
+            window.harness.copyText(codeText);
+            markCopied();
+            return;
+          }
           if (typeof navigator !== 'undefined') {
-            navigator.clipboard?.writeText(codeText).then(() => {
-              copyBtn.textContent = '已复制';
-              setTimeout(() => { copyBtn.textContent = '复制代码'; }, 1400);
-            }).catch(() => {});
+            navigator.clipboard?.writeText(codeText).then(markCopied).catch(() => {});
           }
         });
         headActs.append(copyBtn);

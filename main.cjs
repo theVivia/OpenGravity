@@ -1913,9 +1913,6 @@ async function saveWindowState() {
 if (testing || hasSingleInstanceLock) {
   app.whenReady().then(async () => {
     app.setName('Hachimi');
-    if (process.platform !== 'darwin') {
-      try { Menu.setApplicationMenu(null); } catch {}
-    }
     appIconImage = nativeImage.createFromPath(appIcon);
     electronSession.defaultSession.setPermissionCheckHandler((wc, permission) => (
       permission === 'media' && wc === window?.webContents
@@ -2017,6 +2014,11 @@ if (testing || hasSingleInstanceLock) {
       window.webContents.send('win:state', { maximized: window.isMaximized() });
     });
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    window.webContents.on('before-input-event', (event, input) => {
+      if ((input.control || input.meta) && !input.alt && ['+', '=', '-', '_', '0'].includes(input.key)) {
+        event.preventDefault();
+      }
+    });
     window.webContents.on('will-navigate', (event) => event.preventDefault());
     await window.loadFile(page);
     if (testing) await runSmoke();

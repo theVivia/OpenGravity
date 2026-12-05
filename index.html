@@ -58,20 +58,20 @@
 
       <div class="tb-right">
         <div class="tb-seg">
-          <button id="code-toggle" type="button" class="seg-btn" aria-pressed="false" title="代码工作台">
+          <button id="code-toggle" type="button" class="seg-btn" aria-pressed="false" title="展开 / 收起左侧项目文件树 (Ctrl+Shift+E)">
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M5.5 4.5L2 8l3.5 3.5M10.5 4.5L14 8l-3.5 3.5"/></svg>
-            <span>代码</span>
+            <span>项目</span>
           </button>
           <button id="terminal-toggle" type="button" class="seg-btn" aria-pressed="false" title="集成终端 (Ctrl+`)">
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 5l3 3-3 3M8 11h5"/></svg>
             <span>终端</span>
           </button>
-          <button id="preview-toggle" type="button" class="seg-btn" aria-pressed="false" title="右侧预览面板（图片 / HTML / SVG / PDF / Markdown / 代码）">
+          <button id="preview-toggle" type="button" class="seg-btn" aria-pressed="false" title="右侧文件编辑与预览抽屉">
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M10 2.5v11"/></svg>
             <span>预览</span>
           </button>
           <button id="export-chat" type="button" class="seg-btn" title="导出对话为 Markdown">
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2.5v7M5 6.5L8 9.5l3-3M3 12.5h10"/></svg>
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 10V2.5M5 5.5L8 2.5l3 3M3 10.5v2a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-2"/></svg>
             <span>导出</span>
           </button>
         </div>
@@ -111,35 +111,22 @@
     </header>
 
     <div class="frame">
-      <!-- Far-Left Activity Rail (Codex-style) -->
+      <!-- Far-Left Activity Rail (4 Clean, Non-Redundant Actions) -->
       <nav id="activity-rail" class="activity-rail" aria-label="主功能导航">
-        <button id="rail-home" type="button" class="rail-btn active" title="对话主页">
+        <button id="rail-home" type="button" class="rail-btn active" title="专注对话（收起左右面板）" aria-label="专注对话">
           <svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 8.5L9 3l6.5 5.5V15a1 1 0 0 1-1 1h-3.5v-4.5h-4V16H3.5a1 1 0 0 1-1-1z"/></svg>
           <i id="rail-dot" class="rail-dot" hidden></i>
         </button>
-        <button id="rail-files" type="button" class="rail-btn" title="代码工作台">
-          <svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 3.5h6l3.5 3.5V14.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z"/><path d="M10 3.5V7h3.5"/></svg>
-        </button>
-        <button id="rail-auto" type="button" class="rail-btn" title="自动化与指令工作流 (/goal /schedule /teamwork)">
+        <button id="rail-auto" type="button" class="rail-btn" title="自动化与指令工作流 (/goal /schedule /teamwork)" aria-label="自动化与指令工作流">
           <svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3.5" width="12" height="11.5" rx="2"/><path d="M6 2v3M12 2v3M6.5 10l1.8 1.8L12 8"/></svg>
         </button>
-        <button id="rail-mcp" type="button" class="rail-btn" title="MCP 服务器与社区插件">
-          <svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7 3v3M11 3v3M5 6h8v2.5a4 4 0 0 1-8 0zM9 12.5V16"/></svg>
+        <button id="rail-eco" type="button" class="rail-btn" title="社区生态与扩展中心（MCP / 技能 / 角色 / 内核设置）" aria-label="社区生态与扩展中心">
+          <svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="5" height="5" rx="1.2"/><rect x="10" y="3" width="5" height="5" rx="1.2"/><rect x="3" y="10" width="5" height="5" rx="1.2"/><rect x="10" y="10" width="5" height="5" rx="1.2"/></svg>
           <span id="mcp-badge" class="rail-badge" hidden>0</span>
         </button>
-        <button id="rail-git" type="button" class="rail-btn" title="Git 变更与差异">
-          <svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="5.5" cy="4.5" r="1.7"/><circle cx="12.5" cy="6" r="1.7"/><circle cx="5.5" cy="13.5" r="1.7"/><path d="M5.5 6.2v5.6M12.5 7.7c0 3-3 3.5-7 4"/></svg>
-          <span id="rail-git-count" class="rail-badge" hidden>0</span>
-        </button>
-        <button id="rail-term" type="button" class="rail-btn" title="集成终端 (Ctrl+`)">
-          <svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3.5 5.5L7 9l-3.5 3.5M9 12.5h5.5"/></svg>
-        </button>
         <div class="rail-spacer"></div>
-        <button id="rail-theme" type="button" class="rail-btn" title="虹彩外观与角色">
+        <button id="rail-theme" type="button" class="rail-btn" title="外观、角色与通知设置" aria-label="外观、角色与通知设置">
           <svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="9" cy="9" r="6"/><path d="M9 3v12M3 9h12"/></svg>
-        </button>
-        <button id="rail-eco" type="button" class="rail-btn" title="生态中心与内核设置">
-          <svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="5" height="5" rx="1.2"/><rect x="10" y="3" width="5" height="5" rx="1.2"/><rect x="3" y="10" width="5" height="5" rx="1.2"/><rect x="10" y="10" width="5" height="5" rx="1.2"/></svg>
         </button>
       </nav>
 
@@ -220,18 +207,30 @@
         </details>
       </aside>
 
-      <!-- Code Workbench -->
-      <section id="workbench" class="workbench" aria-label="代码工作台" hidden>
+      <!-- Left Project Explorer (Files & Workspace Search) -->
+      <section id="workbench" class="workbench" aria-label="项目文件树" hidden>
         <div class="workbench-bar">
           <div class="wb-tabs" role="tablist">
-            <button id="wb-tab-files" class="wb-tab active" type="button" role="tab" aria-selected="true">文件</button>
-            <button id="wb-tab-search" class="wb-tab" type="button" role="tab" aria-selected="false">搜索</button>
+            <button id="wb-tab-files" class="wb-icon-btn active" type="button" role="tab" aria-selected="true" title="项目文件树" aria-label="项目文件树">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/></svg>
+            </button>
+            <button id="wb-tab-search" class="wb-icon-btn" type="button" role="tab" aria-selected="false" title="工作区全文搜索" aria-label="工作区全文搜索">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>
+            </button>
           </div>
           <div class="wb-actions">
-            <button id="file-new" type="button" class="quiet icon-sm" title="新建文件">＋文件</button>
-            <button id="dir-new" type="button" class="quiet icon-sm" title="新建文件夹">＋目录</button>
-            <button id="file-refresh" type="button" class="quiet icon-sm" title="刷新文件树">刷新</button>
-            <button id="wb-close" type="button" class="quiet icon-sm wb-close-btn" title="收起代码工作台 (Ctrl+Shift+E)" aria-label="收起代码工作台">收起 ×</button>
+            <button id="file-new" type="button" class="wb-icon-btn" title="新建文件" aria-label="新建文件">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 2.5h5l3 3v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z"/><path d="M8 7v4M6 9h4"/></svg>
+            </button>
+            <button id="dir-new" type="button" class="wb-icon-btn" title="新建文件夹" aria-label="新建文件夹">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/><path d="M8 7v3.5M6.25 8.75h3.5"/></svg>
+            </button>
+            <button id="file-refresh" type="button" class="wb-icon-btn" title="刷新文件树" aria-label="刷新文件树">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7M13.5 3v2.5H11"/></svg>
+            </button>
+            <button id="wb-close" type="button" class="wb-icon-btn wb-close-btn" title="收起项目文件树 (Ctrl+Shift+E)" aria-label="收起项目文件树">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+            </button>
           </div>
         </div>
         <div class="workbench-body">
@@ -244,30 +243,10 @@
               <div id="text-search-results" class="search-results"></div>
             </div>
           </div>
-          <div class="editor-pane">
-            <div id="editor-tabs" class="editor-tabs" aria-label="已打开文件"></div>
-            <div class="workbench-bar editor-bar">
-              <span id="file-name">选择一个文件</span>
-              <button id="file-open-ext" type="button" class="quiet" disabled title="用系统默认程序打开当前文件">外部打开</button>
-              <button id="file-reveal" type="button" class="quiet" disabled title="在资源管理器中定位当前文件">定位</button>
-              <button id="file-attach" type="button" class="quiet" disabled title="将当前文件附加到对话上下文">发给 AI</button>
-              <button id="file-preview" type="button" class="quiet" hidden>预览</button>
-              <button id="file-diff" type="button" class="quiet" disabled>差异</button>
-              <button id="file-reload" type="button" class="quiet">重新加载</button>
-              <button id="file-save" type="button" class="quiet" disabled>保存</button>
-            </div>
-            <div id="editor-surface" class="editor-surface">
-              <pre id="line-numbers" class="line-numbers" aria-hidden="true">1</pre>
-              <textarea id="code-editor" spellcheck="false" aria-label="代码编辑器" disabled></textarea>
-            </div>
-            <div id="code-preview" class="code-preview message agent" aria-label="Markdown 预览" hidden></div>
-            <div id="code-diff" class="code-diff" aria-label="Git 差异" hidden></div>
-            <div id="editor-status" role="status"></div>
-          </div>
         </div>
       </section>
 
-      <div id="split-resizer" class="split-resizer" title="拖拽调整宽度" hidden></div>
+      <div id="split-resizer" class="split-resizer" title="拖拽调整项目栏宽度" hidden></div>
 
       <!-- Main Conversation Canvas -->
       <main class="conversation">
@@ -354,6 +333,7 @@
               <strong id="plan-dock-title">目标与执行计划</strong>
               <span id="plan-dock-count" class="plan-dock-count">0 / 0</span>
               <div class="plan-dock-acts">
+                <button id="plan-dock-sync" type="button" class="plan-act-btn sync" title="将当前修改后的目标与计划发送给 AI 按最新要求执行">同步 AI</button>
                 <button id="plan-dock-done" type="button" class="plan-act-btn finish" title="标记当前目标全部完成">完成</button>
                 <button id="plan-dock-pause" type="button" class="plan-act-btn" title="暂停 / 继续当前目标">暂停</button>
                 <button id="plan-dock-add" type="button" class="plan-act-btn" title="新增计划步骤">＋步骤</button>
@@ -474,23 +454,69 @@
         </div>
       </main>
 
-      <!-- Right-Side Preview Drawer (Images / HTML / SVG / PDF / Audio / Video / Markdown / Code) -->
-      <div id="preview-resizer" class="split-resizer" title="拖拽调整右侧预览宽度" hidden></div>
-      <aside id="preview-pane" class="preview-pane" aria-label="右侧预览面板" hidden>
-        <div class="preview-bar">
-          <span id="preview-kind-badge" class="file-kind-badge">FILE</span>
-          <strong id="preview-title">右侧预览</strong>
-          <div class="preview-acts">
-            <button id="preview-mode-btn" type="button" class="quiet icon-sm" hidden>源码</button>
-            <button id="preview-edit-btn" type="button" class="quiet icon-sm" hidden title="在代码工作台打开编辑">编辑</button>
-            <button id="preview-ext-btn" type="button" class="quiet icon-sm" hidden title="用系统默认程序打开">外部</button>
-            <button id="preview-reveal-btn" type="button" class="quiet icon-sm" hidden title="在资源管理器中定位">定位</button>
-            <button id="preview-close" type="button" class="quiet icon-sm wb-close-btn" title="收起右侧预览">×</button>
+      <!-- Right-Side Unified Preview & File Editor Drawer -->
+      <div id="preview-resizer" class="split-resizer" title="拖拽调整右侧抽屉宽度" hidden></div>
+      <aside id="preview-pane" class="preview-pane" aria-label="右侧预览与文件工作台" hidden>
+        <div class="rp-header">
+          <div class="rp-tabs" role="tablist">
+            <button id="rp-tab-preview" type="button" class="rp-tab active" role="tab" aria-selected="true">预览</button>
+            <button id="rp-tab-editor" type="button" class="rp-tab" role="tab" aria-selected="false">代码编辑</button>
+          </div>
+          <button id="preview-close" type="button" class="wb-icon-btn wb-close-btn" title="收起右侧抽屉" aria-label="收起右侧抽屉">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+          </button>
+        </div>
+        <div id="preview-rich-view" class="preview-view">
+          <div class="preview-bar">
+            <span id="preview-kind-badge" class="file-kind-badge">FILE</span>
+            <strong id="preview-title">右侧预览</strong>
+            <div class="preview-acts">
+              <button id="preview-mode-btn" type="button" class="quiet icon-sm" hidden>源码</button>
+              <button id="preview-edit-btn" type="button" class="quiet icon-sm" hidden title="切换到代码编辑视图">编辑</button>
+              <button id="preview-ext-btn" type="button" class="quiet icon-sm" hidden title="用系统默认程序打开">外部</button>
+              <button id="preview-reveal-btn" type="button" class="quiet icon-sm" hidden title="在资源管理器中定位">定位</button>
+            </div>
+          </div>
+          <div id="preview-meta" class="preview-meta" hidden></div>
+          <div id="preview-body" class="preview-body">
+            <div class="preview-empty">点击任意上传文件、图片、聊天文件链接，或 HTML / SVG / Markdown 代码块的「右侧预览」按钮即可在此实时预览。</div>
           </div>
         </div>
-        <div id="preview-meta" class="preview-meta" hidden></div>
-        <div id="preview-body" class="preview-body">
-          <div class="preview-empty">点击任意上传文件、图片、聊天文件链接，或 HTML / SVG / Markdown 代码块的「预览」按钮即可在此实时预览。</div>
+        <div id="editor-pane" class="editor-pane" hidden>
+          <div id="editor-tabs" class="editor-tabs" aria-label="已打开文件"></div>
+          <div class="workbench-bar editor-bar">
+            <span id="file-name">选择一个文件</span>
+            <div class="editor-acts">
+              <button id="file-open-ext" type="button" class="wb-icon-btn" disabled title="用系统默认程序打开" aria-label="用系统默认程序打开">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6.5 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3M9.5 2.5h4v4M13.5 2.5L7.5 8.5"/></svg>
+              </button>
+              <button id="file-reveal" type="button" class="wb-icon-btn" disabled title="在资源管理器中定位" aria-label="在资源管理器中定位">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/></svg>
+              </button>
+              <button id="file-attach" type="button" class="wb-icon-btn" disabled title="将当前文件附加到对话" aria-label="发给 AI">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12.5 7.5l-5.2 5.2a3 3 0 1 1-4.2-4.2l5.7-5.7a2 2 0 1 1 2.8 2.8l-5.6 5.6a1 1 0 1 1-1.4-1.4l5-5"/></svg>
+              </button>
+              <button id="file-preview" type="button" class="wb-icon-btn" hidden title="预览渲染 Markdown" aria-label="预览 Markdown">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8s-2.5 4.5-6.5 4.5S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/></svg>
+              </button>
+              <button id="file-diff" type="button" class="wb-icon-btn" disabled title="查看 Git 差异" aria-label="查看 Git 差异">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4.5 3.5v9M2.5 6.5h4M11.5 3.5v4M9.5 5.5h4M9.5 11.5h4"/></svg>
+              </button>
+              <button id="file-reload" type="button" class="wb-icon-btn" title="重新加载文件" aria-label="重新加载文件">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7M13.5 3v2.5H11"/></svg>
+              </button>
+              <button id="file-save" type="button" class="wb-icon-btn" disabled title="保存修改 (Ctrl+S)" aria-label="保存文件">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 2.5h8l2.5 2.5v8.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z"/><path d="M5 2.5v3.5h5V2.5M5 13.5v-4h6v4"/></svg>
+              </button>
+            </div>
+          </div>
+          <div id="editor-surface" class="editor-surface">
+            <pre id="line-numbers" class="line-numbers" aria-hidden="true">1</pre>
+            <textarea id="code-editor" spellcheck="false" aria-label="代码编辑器" disabled></textarea>
+          </div>
+          <div id="code-preview" class="code-preview message agent" aria-label="Markdown 预览" hidden></div>
+          <div id="code-diff" class="code-diff" aria-label="Git 差异" hidden></div>
+          <div id="editor-status" role="status"></div>
         </div>
       </aside>
     </div>

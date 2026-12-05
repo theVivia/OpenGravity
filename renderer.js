@@ -455,11 +455,10 @@ function copyText(text, statusHint = '') {
     if (typeof window.harness?.copyText === 'function') {
       void window.harness.copyText(value);
       ok = true;
+    } else if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(value).catch(() => {});
+      ok = true;
     }
-  } catch {}
-  try {
-    navigator.clipboard?.writeText(value).catch(() => {});
-    ok = true;
   } catch {}
   if (statusHint) editorStatus(statusHint);
   return ok;
@@ -646,7 +645,6 @@ window.onMarkdownFileLink = async (fileUrl, mode = 'auto') => {
   try {
     const res = await window.harness.openLocalFile(fileUrl, mode);
     if (res?.openedInWorkbench && res.relative) {
-      toggleWorkbench(true);
       await openFile(res.relative);
       if (res.line) jumpToEditorLine(res.line);
     }
@@ -1034,7 +1032,8 @@ resizer.addEventListener('mousedown', (event) => {
   const startX = event.clientX;
   const startW = workbench.getBoundingClientRect().width;
   const onMove = (e) => {
-    const next = Math.max(280, Math.min(window.innerWidth - 420, startW + (e.clientX - startX)));
+    const maxW = Math.min(520, Math.max(180, window.innerWidth - 420));
+    const next = Math.max(180, Math.min(maxW, startW + (e.clientX - startX)));
     document.documentElement.style.setProperty('--wb-width', next + 'px');
   };
   const onUp = () => {
@@ -1047,12 +1046,31 @@ resizer.addEventListener('mousedown', (event) => {
 });
 
 // ============================================================
-// ============================================================
-// Right-Side Preview Drawer (Images / HTML / SVG / PDF / Video / Audio / MD / Code)
+// Right-Side Unified Preview & File Editor Drawer
 // ============================================================
 const previewPaneEl = byId('preview-pane');
 const previewResizerEl = byId('preview-resizer');
 let currentPreview = null; // { kind, name, fsPath?, relative?, text?, dataUrl?, size?, mtime?, lang?, showSource? }
+let rightPaneMode = 'preview';
+
+function setRightPaneMode(mode = 'preview') {
+  rightPaneMode = mode === 'editor' ? 'editor' : 'preview';
+  const richView = byId('preview-rich-view');
+  const editorPane = byId('editor-pane');
+  const tabPrev = byId('rp-tab-preview');
+  const tabEdit = byId('rp-tab-editor');
+  if (richView) richView.hidden = rightPaneMode !== 'preview';
+  if (editorPane) editorPane.hidden = rightPaneMode !== 'editor';
+  if (tabPrev) {
+    tabPrev.classList.toggle('active', rightPaneMode === 'preview');
+    tabPrev.setAttribute('aria-selected', String(rightPaneMode === 'preview'));
+  }
+  if (tabEdit) {
+    tabEdit.classList.toggle('active', rightPaneMode === 'editor');
+    tabEdit.setAttribute('aria-selected', String(rightPaneMode === 'editor'));
+  }
+  togglePreviewPane(true);
+}
 
 function formatBytes(n) {
   const num = Number(n || 0);
@@ -1089,11 +1107,12 @@ function togglePreviewPane(open) {
   previewResizerEl.hidden = !next;
   document.body.classList.toggle('preview-open', next);
   byId('preview-toggle')?.setAttribute('aria-pressed', String(next));
+  byId('rail-home')?.classList.toggle('active', workbench.hidden && !next);
 }
 
 function renderPreviewPayload(item) {
   currentPreview = item;
-  togglePreviewPane(true);
+  setRightPaneMode('preview');
   const badge = byId('preview-kind-badge');
   const info = fileKindInfo(item.kind, item.ext);
   badge.textContent = info.badge;
@@ -1280,13 +1299,14 @@ window.onMarkdownCodePreview = (lang, codeText) => {
 
 byId('preview-toggle').addEventListener('click', () => togglePreviewPane());
 byId('preview-close').addEventListener('click', () => togglePreviewPane(false));
+byId('rp-tab-preview')?.addEventListener('click', () => setRightPaneMode('preview'));
+byId('rp-tab-editor')?.addEventListener('click', () => setRightPaneMode('editor'));
 byId('preview-mode-btn').addEventListener('click', () => {
   if (!currentPreview) return;
   renderPreviewPayload({ ...currentPreview, showSource: !currentPreview.showSource });
 });
 byId('preview-edit-btn').addEventListener('click', () => {
   if (!currentPreview?.relative) return;
-  toggleWorkbench(true);
   void openFile(currentPreview.relative);
 });
 byId('preview-ext-btn').addEventListener('click', () => {
@@ -1386,8 +1406,10 @@ function updateFileButtons() {
 function closeDiff() {
   byId('code-diff').hidden = true;
   byId('code-preview').hidden = true;
-  byId('file-diff').textContent = '差异';
-  byId('file-preview').textContent = '预览';
+  byId('file-diff').classList.remove('active');
+  byId('file-diff').title = '查看 Git 差异';
+  byId('file-preview').classList.remove('active');
+  byId('file-preview').title = '预览渲染 Markdown';
   byId('editor-surface').hidden = false;
 }
 
@@ -1463,6 +1485,7 @@ async function openFile(relative, discard = false) {
   const existing = openTabs.find((t) => t.path === relative);
   if (existing && !discard) {
     activateTab(existing);
+    setRightPaneMode('editor');
     return;
   }
   fileAction = true;
@@ -1482,6 +1505,7 @@ async function openFile(relative, discard = false) {
       openTabs.push(tab);
       activateTab(tab);
     }
+    setRightPaneMode('editor');
     editorStatus();
   } catch (error) {
     editorStatus(error.message);
@@ -1631,7 +1655,13 @@ async function renderTree(parent, relative, revision) {
           dot.textContent = status;
           button.append(dot);
         }
-        button.addEventListener('click', () => void openFile(child));
+        button.addEventListener('click', () => {
+          if (/\.(?:png|jpe?g|webp|gif|bmp|ico|svg|pdf|mp4|webm|mp3|wav|ogg|html?)$/i.test(child)) {
+            void openPreviewForFile(joinWorkspacePath(child));
+          } else {
+            void openFile(child);
+          }
+        });
 
         const renBtn = document.createElement('button');
         renBtn.type = 'button';
@@ -1809,7 +1839,7 @@ byId('text-search-input').addEventListener('input', (e) => {
 function clampWorkbenchWidth() {
   const raw = document.documentElement.style.getPropertyValue('--wb-width');
   if (!raw || !raw.endsWith('px')) return;
-  const maxW = Math.max(260, window.innerWidth - 380);
+  const maxW = Math.min(520, Math.max(180, window.innerWidth - 420));
   const cur = parseFloat(raw);
   if (Number.isFinite(cur) && cur > maxW) {
     document.documentElement.style.setProperty('--wb-width', maxW + 'px');
@@ -1823,8 +1853,8 @@ function toggleWorkbench(force) {
   resizer.hidden = !open;
   document.body.classList.toggle('code-open', open);
   byId('code-toggle').setAttribute('aria-pressed', String(open));
-  byId('rail-files').classList.toggle('active', open);
-  byId('rail-home').classList.toggle('active', !open);
+  byId('rail-files')?.classList.toggle('active', open);
+  byId('rail-home')?.classList.toggle('active', !open && previewPaneEl.hidden);
   if (open) {
     clampWorkbenchWidth();
     reloadTree();
@@ -1854,11 +1884,13 @@ byId('file-preview').addEventListener('click', () => {
   if (!preview.hidden) { closeDiff(); return; }
   if (!activeTab) return;
   byId('code-diff').hidden = true;
-  byId('file-diff').textContent = '差异';
+  byId('file-diff').classList.remove('active');
+  byId('file-diff').title = '查看 Git 差异';
   byId('editor-surface').hidden = true;
   window.renderMarkdown(preview, editor.value);
   preview.hidden = false;
-  byId('file-preview').textContent = '编辑';
+  byId('file-preview').classList.add('active');
+  byId('file-preview').title = '返回源码编辑';
 });
 byId('file-diff').addEventListener('click', async () => {
   const output = byId('code-diff');
@@ -1869,11 +1901,13 @@ byId('file-diff').addEventListener('click', async () => {
     const diff = await window.harness.diffFile(currentTab.path);
     if (currentTab !== activeTab) return;
     byId('code-preview').hidden = true;
-    byId('file-preview').textContent = '预览';
+    byId('file-preview').classList.remove('active');
+    byId('file-preview').title = '预览渲染 Markdown';
     renderDiffView(diff);
     output.hidden = false;
     byId('editor-surface').hidden = true;
-    byId('file-diff').textContent = '编辑';
+    byId('file-diff').classList.add('active');
+    byId('file-diff').title = '返回源码编辑';
     editorStatus('对比 Git HEAD 与磁盘内容');
   } catch {
     if (currentTab === activeTab) editorStatus('无法读取 Git 差异，请确认 Git 可用且工作区有提交。');
@@ -2457,13 +2491,16 @@ function updateActiveCommandUI() {
 }
 
 function renderPopup() {
+  const prevScroll = composerPopup.scrollTop;
   composerPopup.replaceChildren();
   if (!popupItems.length) { closePopup(); return; }
   composerPopup.hidden = false;
+  let activeBtn = null;
   popupItems.forEach((item, idx) => {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'popup-item' + (idx === popupIndex ? ' active' : '');
+    if (idx === popupIndex) activeBtn = btn;
     const strong = document.createElement('strong');
     strong.textContent = item.title;
     const span = document.createElement('span');
@@ -2478,6 +2515,18 @@ function renderPopup() {
     btn.addEventListener('mousedown', (e) => { e.preventDefault(); void applyPopupItem(item); });
     composerPopup.append(btn);
   });
+  composerPopup.scrollTop = prevScroll;
+  if (activeBtn) {
+    const pad = 6;
+    const top = activeBtn.offsetTop;
+    const bottom = top + activeBtn.offsetHeight;
+    if (top - pad < composerPopup.scrollTop) {
+      composerPopup.scrollTop = Math.max(0, top - pad);
+    } else if (bottom + pad > composerPopup.scrollTop + composerPopup.clientHeight) {
+      composerPopup.scrollTop = bottom + pad - composerPopup.clientHeight;
+    }
+    try { activeBtn.scrollIntoView({ block: 'nearest' }); } catch {}
+  }
 }
 
 function runLocalCommandAction(action) {
@@ -2690,11 +2739,10 @@ permModeMenu.addEventListener('click', async (e) => {
 
 // Far-Left Activity Rail + Automations Dialog
 byId('rail-home').addEventListener('click', () => {
-  if (document.body.classList.contains('sidebar-collapsed')) toggleSidebar(false);
   if (!workbench.hidden) toggleWorkbench(false);
+  if (!previewPaneEl.hidden) togglePreviewPane(false);
   byId('rail-home').classList.add('active');
 });
-byId('rail-files').addEventListener('click', () => toggleWorkbench());
 byId('rail-auto').addEventListener('click', () => byId('auto-dialog').showModal());
 byId('auto-close').addEventListener('click', () => byId('auto-dialog').close());
 for (const btn of document.querySelectorAll('[data-slash]')) {
@@ -2705,9 +2753,6 @@ for (const btn of document.querySelectorAll('[data-slash]')) {
     promptInput.focus();
   });
 }
-byId('rail-mcp').addEventListener('click', () => openEcoDialog('mcp'));
-byId('rail-git').addEventListener('click', () => toggleWorkbench());
-byId('rail-term').addEventListener('click', () => toggleTerminal());
 byId('rail-theme').addEventListener('click', () => { syncAppearanceInputs(); byId('settings').showModal(); });
 byId('rail-eco').addEventListener('click', () => openEcoDialog('discover'));
 byId('git-badge').addEventListener('click', () => toggleWorkbench(true));
@@ -4283,6 +4328,145 @@ byId('plan-dock-clear').addEventListener('click', (e) => {
   clearPlanDock(true);
 });
 
+function isSystemPromptText(text) {
+  return /^(?:【目标与计划已更新】|请继续推进以下未完成的目标与计划步骤：|↻\s*已(?:保存并)?同步|▶\s*继续推进当前目标与计划|已同步当前目标与执行计划给\s*AI|已保存并同步更新后的目标与计划给\s*AI|已继续推进当前目标与计划)/.test(String(text || '').trim());
+}
+
+function addSystemEvent(label, detail = '') {
+  byId('empty').hidden = true;
+  const details = document.createElement('details');
+  details.className = 'system-event' + (detail ? '' : ' empty-body');
+
+  const summary = document.createElement('summary');
+  const dot = document.createElement('i');
+  dot.className = 'system-event-dot';
+  const labelEl = document.createElement('span');
+  labelEl.className = 'system-event-label';
+  labelEl.textContent = label || '系统事件';
+  summary.append(dot, labelEl);
+
+  if (detail) {
+    const hint = document.createElement('span');
+    hint.className = 'system-event-hint';
+    hint.textContent = '点击查看详情';
+    summary.append(hint);
+  }
+  details.append(summary);
+
+  if (detail) {
+    const body = document.createElement('div');
+    body.className = 'system-event-body';
+    body.textContent = detail;
+    details.append(body);
+  }
+
+  stack.append(details);
+  if (messages) messages.scrollTop = messages.scrollHeight;
+  return details;
+}
+
+function syncPlanToAgent(reason = 'updated') {
+  if (!currentPlanEntries?.length) return false;
+  const statusIcons = { completed: '✓', in_progress: '●', failed: '✕', pending: '○' };
+  const formatted = currentPlanEntries
+    .map((e, idx) => `${idx + 1}. [${statusIcons[e.status] || '○'}] ${e.content ?? e.title ?? ''}`)
+    .join('\n');
+  const syncPrompt = `【目标与计划已更新】请严格按照以下最新目标与步骤继续执行：\n\n${formatted}`;
+  const payload = {
+    id: crypto.randomUUID(),
+    userText: syncPrompt,
+    displayText: reason === 'manual' ? '已同步当前目标与执行计划给 AI' : '已保存并同步更新后的目标与计划给 AI',
+    fullPrompt: syncPrompt,
+    systemEvent: true,
+    systemDetail: formatted,
+    thumbUrls: [],
+    fileCards: [],
+    imagePayload: []
+  };
+  if (busy) {
+    messageQueue.push(payload);
+    persistCurrentWorkstate();
+    renderQueueBar();
+    refresh();
+    byId('turn-status').textContent = '已将更新后的计划加入待发送队列';
+  } else if (connected || directory) {
+    void dispatchTurn(payload);
+  }
+  return true;
+}
+
+function createPlanTextareaEditor({ initialValue = '', placeholder = '', onSave, onCancel }) {
+  const wrap = document.createElement('div');
+  wrap.className = 'plan-edit-wrap';
+
+  const ta = document.createElement('textarea');
+  ta.className = 'plan-inline-textarea inline-rename-input';
+  ta.value = initialValue;
+  if (placeholder) ta.placeholder = placeholder;
+
+  const acts = document.createElement('div');
+  acts.className = 'plan-edit-actions';
+
+  const hint = document.createElement('span');
+  hint.className = 'plan-edit-hint';
+  hint.textContent = 'Ctrl+Enter 保存并同步 · Esc 取消';
+
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'plan-act-btn';
+  cancelBtn.textContent = '取消';
+
+  const saveOnlyBtn = document.createElement('button');
+  saveOnlyBtn.type = 'button';
+  saveOnlyBtn.className = 'plan-act-btn';
+  saveOnlyBtn.textContent = '仅保存';
+
+  const saveSyncBtn = document.createElement('button');
+  saveSyncBtn.type = 'button';
+  saveSyncBtn.className = 'plan-act-btn sync';
+  saveSyncBtn.textContent = '保存并同步给 AI';
+
+  acts.append(hint, cancelBtn, saveOnlyBtn, saveSyncBtn);
+  wrap.append(ta, acts);
+
+  let finished = false;
+  const finishSave = (syncNow) => {
+    if (finished) return;
+    finished = true;
+    onSave(ta.value.trim(), syncNow);
+  };
+  const finishCancel = () => {
+    if (finished) return;
+    finished = true;
+    onCancel();
+  };
+
+  cancelBtn.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); finishCancel(); });
+  saveOnlyBtn.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); finishSave(false); });
+  saveSyncBtn.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); finishSave(true); });
+  ta.addEventListener('keydown', (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      finishSave(true);
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      finishCancel();
+    }
+  });
+  requestAnimationFrame(() => {
+    ta.style.height = Math.min(220, Math.max(76, ta.scrollHeight + 4)) + 'px';
+  });
+  return { wrap, textarea: ta };
+}
+
+byId('plan-dock-sync')?.addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  syncPlanToAgent('manual');
+});
+
 byId('plan-dock-done').addEventListener('click', (e) => {
   e.preventDefault();
   e.stopPropagation();
@@ -4317,8 +4501,10 @@ byId('plan-dock-pause').addEventListener('click', async (e) => {
       void dispatchTurn({
         id: crypto.randomUUID(),
         userText: resumeText,
-        displayText: '▶ 继续推进当前目标与计划',
+        displayText: '已继续推进当前目标与计划',
         fullPrompt: resumeText,
+        systemEvent: true,
+        systemDetail: remaining,
         thumbUrls: [],
         imagePayload: []
       });
@@ -4332,32 +4518,27 @@ byId('plan-dock-add').addEventListener('click', (e) => {
   const dock = byId('plan-dock');
   const list = byId('plan-dock-list');
   dock.open = true;
-  if (list.querySelector('.plan-add-row')) { list.querySelector('.plan-add-row input')?.focus(); return; }
+  if (list.querySelector('.plan-add-row')) { list.querySelector('.plan-add-row textarea')?.focus(); return; }
   const row = document.createElement('div');
   row.className = 'plan-entry plan-add-row';
-  const input = document.createElement('input');
-  input.type = 'text';
-  input.className = 'plan-inline-input inline-rename-input';
-  input.placeholder = '输入新步骤内容，Enter 添加，Esc 取消…';
-  row.append(input);
-  list.append(row);
-  input.focus();
-  let finished = false;
-  const done = (save) => {
-    if (finished) return;
-    finished = true;
-    const val = input.value.trim();
-    row.remove();
-    if (save && val) {
-      const next = [...(currentPlanEntries || []), { content: val, status: 'pending' }];
-      showPlan({ entries: next });
+  const { wrap, textarea } = createPlanTextareaEditor({
+    initialValue: '',
+    placeholder: '输入完整目标或计划步骤（支持多行与拖拽右下角拉伸）…',
+    onSave: (val, syncNow) => {
+      row.remove();
+      if (val) {
+        const next = [...(currentPlanEntries || []), { content: val, status: 'pending' }];
+        showPlan({ entries: next });
+        if (syncNow) syncPlanToAgent('added');
+      }
+    },
+    onCancel: () => {
+      row.remove();
     }
-  };
-  input.addEventListener('blur', () => done(true));
-  input.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter') { ev.preventDefault(); done(true); }
-    if (ev.key === 'Escape') { ev.preventDefault(); done(false); }
   });
+  row.append(wrap);
+  list.append(row);
+  textarea.focus();
 });
 
 function extractGoalDirective(rawText) {
@@ -4467,26 +4648,23 @@ function showPlan(update, { persist = true } = {}) {
     textEl.textContent = label;
 
     const startEdit = () => {
-      const input = document.createElement('input');
-      input.type = 'text';
-      input.className = 'plan-inline-input inline-rename-input';
-      input.value = currentPlanEntries[idx].content;
-      textEl.replaceWith(input);
-      input.focus();
-      input.select();
-      let done = false;
-      const commit = (save) => {
-        if (done) return;
-        done = true;
-        const nextVal = input.value.trim();
-        if (save && nextVal) currentPlanEntries[idx].content = nextVal;
-        showPlan({ entries: currentPlanEntries });
-      };
-      input.addEventListener('blur', () => commit(true));
-      input.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Enter') { ev.preventDefault(); commit(true); }
-        if (ev.key === 'Escape') { ev.preventDefault(); commit(false); }
+      if (row.querySelector('.plan-edit-wrap')) return;
+      acts.hidden = true;
+      const { wrap, textarea } = createPlanTextareaEditor({
+        initialValue: currentPlanEntries[idx].content,
+        placeholder: '编辑完整目标或计划步骤…',
+        onSave: (nextVal, syncNow) => {
+          if (nextVal) currentPlanEntries[idx].content = nextVal;
+          showPlan({ entries: currentPlanEntries });
+          if (syncNow && nextVal) syncPlanToAgent('edited');
+        },
+        onCancel: () => {
+          showPlan({ entries: currentPlanEntries, persist: false });
+        }
       });
+      textEl.replaceWith(wrap);
+      textarea.focus();
+      textarea.select();
     };
     textEl.addEventListener('dblclick', startEdit);
 
@@ -4525,18 +4703,21 @@ function showPlan(update, { persist = true } = {}) {
     playNotificationSound('done');
   }
 
+  const syncBtn = byId('plan-dock-sync');
+  if (syncBtn) syncBtn.hidden = !entries.length;
   if (doneBtn) doneBtn.hidden = allDone;
   if (pauseBtn) {
     pauseBtn.hidden = allDone;
     pauseBtn.textContent = planPaused ? '继续' : '暂停';
     pauseBtn.classList.toggle('active', planPaused);
   }
+  const activeFirstLine = activeText ? (activeText.split(/\r?\n/).map((s) => s.trim()).find(Boolean) || '') : '';
   titleEl.textContent = allDone
     ? '目标已完成'
     : planPaused
       ? '目标已暂停'
-      : activeText
-        ? `正在推进 · ${activeText}`
+      : activeFirstLine
+        ? `正在推进 · ${activeFirstLine}`
         : '目标与执行计划';
   countEl.textContent = `${doneCount} / ${entries.length}`;
   dock.hidden = false;
@@ -4545,15 +4726,14 @@ function showPlan(update, { persist = true } = {}) {
 }
 
 function seedGoalPlan(userText) {
-  const m = String(userText || '').trim().match(/^\/(goal|plan)\s+(.+)$/is);
+  const m = String(userText || '').trim().match(/^\/(goal|plan)\s+([\s\S]+)$/i);
   if (!m) return;
-  const firstLine = m[2].split(/\r?\n/).map((s) => s.trim()).find(Boolean) || m[2];
-  const label = firstLine.replace(/\s+/g, ' ').trim().slice(0, 84);
-  if (!label) return;
+  const fullText = m[2].trim();
+  if (!fullText) return;
   planPaused = false;
   showPlan({
     entries: [{
-      content: `${m[1].toLowerCase() === 'goal' ? '目标' : '计划'}：${label}`,
+      content: `${m[1].toLowerCase() === 'goal' ? '目标' : '计划'}：${fullText}`,
       status: 'in_progress',
       seeded: true
     }]
@@ -4911,7 +5091,7 @@ async function refreshGitStatus() {
   if (!directory) {
     gitInfo = { isRepo: false, branch: '', files: {}, dirtyCount: 0, insertions: 0, deletions: 0 };
     badge.hidden = true;
-    railBadge.hidden = true;
+    if (railBadge) railBadge.hidden = true;
     return;
   }
   try {
@@ -4919,18 +5099,20 @@ async function refreshGitStatus() {
     if (gitInfo.isRepo) {
       badge.textContent = `${gitInfo.branch}${gitInfo.dirtyCount ? ` · ${gitInfo.dirtyCount}` : ''}`;
       badge.title = gitInfo.dirtyCount
-        ? `当前仓库 ${gitInfo.branch} 分支有 ${gitInfo.dirtyCount} 个变更文件 (+${gitInfo.insertions || 0} / -${gitInfo.deletions || 0})，点击打开代码工作台查看`
+        ? `当前仓库 ${gitInfo.branch} 分支有 ${gitInfo.dirtyCount} 个变更文件 (+${gitInfo.insertions || 0} / -${gitInfo.deletions || 0})，点击打开左侧项目栏查看`
         : `当前仓库 ${gitInfo.branch} 分支工作区干净`;
       badge.hidden = false;
-      railBadge.textContent = String(gitInfo.dirtyCount);
-      railBadge.hidden = !gitInfo.dirtyCount;
+      if (railBadge) {
+        railBadge.textContent = String(gitInfo.dirtyCount);
+        railBadge.hidden = !gitInfo.dirtyCount;
+      }
     } else {
       badge.hidden = true;
-      railBadge.hidden = true;
+      if (railBadge) railBadge.hidden = true;
     }
   } catch {
     badge.hidden = true;
-    railBadge.hidden = true;
+    if (railBadge) railBadge.hidden = true;
   }
 }
 
@@ -5274,12 +5456,21 @@ async function dispatchTurn(payload) {
   resetThoughtState();
   seedGoalPlan(payload.userText);
 
-  addMessage('user', payload.displayText, payload.thumbUrls, payload.fileCards || [], payload.quote || null);
-  if (!runThread.turns.length) {
+  if (payload.systemEvent) {
+    addSystemEvent(payload.displayText, payload.systemDetail || '');
+  } else {
+    addMessage('user', payload.displayText, payload.thumbUrls, payload.fileCards || [], payload.quote || null);
+  }
+  if (!runThread.turns.length && !payload.systemEvent) {
     const firstFile = payload.fileCards?.[0]?.label;
     runThread.title = (payload.userText || payload.displayText || payload.quote?.text || (firstFile ? `文件: ${firstFile}` : '图片对话')).replace(/\s+/g, ' ').slice(0, 46);
   }
-  const turn = { user: payload.displayText || (payload.fileCards?.length ? `[文件: ${payload.fileCards.map((f) => f.label).join(', ')}]` : (payload.quote ? '[引用回复]' : '[图片]')), assistant: '', ...(payload.quote ? { quote: payload.quote } : {}) };
+  const turn = {
+    user: payload.displayText || (payload.fileCards?.length ? `[文件: ${payload.fileCards.map((f) => f.label).join(', ')}]` : (payload.quote ? '[引用回复]' : '[图片]')),
+    assistant: '',
+    ...(payload.quote ? { quote: payload.quote } : {}),
+    ...(payload.systemEvent ? { systemEvent: true, systemDetail: payload.systemDetail || '' } : {})
+  };
   runThread.turns.push(turn);
   updateHistory();
 
@@ -5813,7 +6004,7 @@ function updateHistory() {
 
 function saveActiveToSlot() {
   if (!current) return;
-  const hasNodes = Boolean(stack.querySelector('.message-wrap,.tool,.thought'));
+  const hasNodes = Boolean(stack.querySelector('.message-wrap,.tool,.thought,.system-event'));
   const hasRealContent = Boolean(busy || hasNodes || current.turns?.length || current.remote || permissions.size || messageQueue.length);
   if (!hasRealContent) {
     // Discard empty idle draft instead of turning it into a phantom sidebar session!
@@ -5827,7 +6018,7 @@ function saveActiveToSlot() {
   const permEl = existing?.permEl || document.createElement('div');
   stageEl.replaceChildren();
   permEl.replaceChildren();
-  for (const el of [...stack.querySelectorAll('.message-wrap,.tool,.thought,.plan-card')]) {
+  for (const el of [...stack.querySelectorAll('.message-wrap,.tool,.thought,.system-event,.plan-card')]) {
     stageEl.append(el);
   }
   for (const card of [...byId('permissions').children]) {
@@ -5927,10 +6118,10 @@ function restoreSlotToActive(slot) {
   connected = slot.connected;
   activeTurnErrored = Boolean(slot.errored);
 
-  stack.querySelectorAll('.message-wrap,.tool,.thought,.plan-card').forEach((el) => el.remove());
+  stack.querySelectorAll('.message-wrap,.tool,.thought,.system-event,.plan-card').forEach((el) => el.remove());
   for (const el of [...slot.stageEl.children]) stack.append(el);
   byId('permissions').replaceChildren(...slot.permEl.children);
-  byId('empty').hidden = Boolean(stack.querySelector('.message-wrap,.tool,.thought'));
+  byId('empty').hidden = Boolean(stack.querySelector('.message-wrap,.tool,.thought,.system-event'));
   byId('turn-status').textContent = slot.turnStatus || '';
 
   if (slot.planEntries?.length) {
@@ -6004,7 +6195,7 @@ async function openRemoteSession(remote) {
   tools.clear();
   permissions.clear();
   byId('permissions').replaceChildren();
-  stack.querySelectorAll('.message-wrap,.tool,.thought,.plan-card').forEach((element) => element.remove());
+  stack.querySelectorAll('.message-wrap,.tool,.thought,.system-event,.plan-card').forEach((element) => element.remove());
   promptInput.value = sessionDrafts.get(draftKeyOf(current)) ?? '';
   restorePersistedWorkstate(workstateKey(current), { restoreDraft: !promptInput.value });
   autoGrowPrompt();
@@ -6021,6 +6212,7 @@ async function openRemoteSession(remote) {
       byId('empty').hidden = true;
       for (const msg of localMsgs) {
         if (msg.role === 'thought') createThoughtCard(false, msg.text);
+        else if (msg.role === 'user' && isSystemPromptText(msg.text)) addSystemEvent('已同步目标与执行计划给 AI', msg.text);
         else addMessage(msg.role === 'user' ? 'user' : 'agent', msg.text);
       }
       messages.scrollTop = messages.scrollHeight;
@@ -6107,7 +6299,7 @@ async function openThread(thread, targetDirectory = null) {
   tools.clear();
   permissions.clear();
   byId('permissions').replaceChildren();
-  stack.querySelectorAll('.message-wrap,.tool,.thought,.plan-card').forEach((element) => element.remove());
+  stack.querySelectorAll('.message-wrap,.tool,.thought,.system-event,.plan-card').forEach((element) => element.remove());
   byId('empty').hidden = false;
   // Clicking "+ 新建会话" (thread === null) preserves any unsent draft & attachments the user already typed!
   if (thread) {
@@ -6121,7 +6313,11 @@ async function openThread(thread, targetDirectory = null) {
   notice();
   byId('turn-status').textContent = '';
   for (const turn of thread?.turns ?? []) {
-    addMessage('user', turn.user, [], [], turn.quote || null);
+    if (turn.systemEvent || isSystemPromptText(turn.user)) {
+      addSystemEvent(turn.user || '已同步目标与执行计划给 AI', turn.systemDetail || '');
+    } else {
+      addMessage('user', turn.user, [], [], turn.quote || null);
+    }
     if (turn.assistant) addMessage('agent', turn.assistant);
   }
   if (thread?.directory) showDirectory(await window.harness.restoreWorkspace(thread.directory));
@@ -6538,6 +6734,18 @@ byId('quote-bar-clear')?.addEventListener('click', () => clearComposerQuote());
   messages?.addEventListener('scroll', hideSelectionBar, { passive: true });
 })();
 
+// Ensure OS clipboard receives non-editable text selections on Ctrl+C / copy
+document.addEventListener('copy', (event) => {
+  const active = document.activeElement;
+  const isEditable = active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT' || active.isContentEditable);
+  if (isEditable) return;
+  const selText = window.getSelection()?.toString() || '';
+  if (!selText) return;
+  event.preventDefault();
+  event.clipboardData?.setData('text/plain', selText);
+  copyText(selText);
+});
+
 // Global shortcuts
 window.addEventListener('keydown', (event) => {
   if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'c') {
@@ -6545,7 +6753,10 @@ window.addEventListener('keydown', (event) => {
     const isEditable = active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT' || active.isContentEditable);
     if (!isEditable) {
       const selText = window.getSelection()?.toString() || '';
-      if (selText) copyText(selText);
+      if (selText) {
+        event.preventDefault();
+        copyText(selText);
+      }
     }
   }
   if (event.ctrlKey && event.key.toLowerCase() === 'k') {
@@ -6644,9 +6855,10 @@ window.runSmoke = async () => {
   const readme = await waitFor(() => [...byId('file-tree').querySelectorAll('button')].find((button) => button.textContent.includes('README.md')));
   readme.click();
   await waitFor(() => !editor.disabled && editor.value.includes('Hachimi'));
-  const workbenchOpens = !workbench.hidden && byId('file-save').disabled;
+  const workbenchOpens = !workbench.hidden && !previewPaneEl.hidden && byId('file-save').disabled;
   byId('wb-close').click();
-  const workbenchCloses = workbench.hidden;
+  byId('preview-close').click();
+  const workbenchCloses = workbench.hidden && previewPaneEl.hidden;
   if (!await connect()) return { passed: false, error: byId('notice').textContent };
   const model = byId('configuration').querySelector('select');
   model.value = 'neon';
@@ -6754,6 +6966,18 @@ window.runSmoke = async () => {
   const finSeed = finalizePlanEntries(currentPlanEntries, { stopReason: 'end_turn', assistantText: '全部完成 <!-- GOAL_COMPLETE -->' });
   const seedAutoDoneOk = finSeed.changed && finSeed.entries.every((e) => e.status === 'completed') && stripGoalDirectives('全部完成 <!-- GOAL_COMPLETE -->') === '全部完成';
   result.goalAutoCompletes = manualDoneOk && seedAutoDoneOk;
+  seedGoalPlan('/goal 第一行超长目标说明\n第二行详细验收标准：' + '详细内容'.repeat(30));
+  const fullGoalText = byId('plan-dock-list').querySelector('.plan-entry-text')?.textContent || '';
+  byId('plan-dock-list').querySelector('.plan-mini-btn')?.click();
+  const planEditTa = byId('plan-dock-list').querySelector('.plan-inline-textarea');
+  const planSyncBtn = [...byId('plan-dock-list').querySelectorAll('.plan-act-btn')].find((b) => b.textContent.includes('同步给 AI'));
+  const planCancelBtn = [...byId('plan-dock-list').querySelectorAll('.plan-act-btn')].find((b) => b.textContent === '取消');
+  result.planFullTextAndResizableEditor = fullGoalText.length > 140
+    && fullGoalText.includes('第二行详细验收标准')
+    && Boolean(planEditTa && planSyncBtn)
+    && getComputedStyle(planEditTa).resize === 'vertical'
+    && getComputedStyle(byId('plan-dock-list')).resize === 'vertical';
+  planCancelBtn?.click();
   clearPlanDock(true);
   // Verify programmatic maximize -> unmaximize toggle and UI sync
   const wasMax = await window.harness.winIsMaximized();
@@ -6895,6 +7119,30 @@ window.runSmoke = async () => {
     && Boolean(qUserMsg.querySelector('.msg-quote-chip')?.textContent.includes('Quoting this agent insight'));
   qUserMsg.closest('.message-wrap')?.remove();
   clearComposerQuote();
+
+  promptInput.value = '/';
+  promptInput.setSelectionRange(1, 1);
+  await updateComposerPopup();
+  for (let k = 0; k < 8; k++) {
+    promptInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+  }
+  const activePopupBtn = composerPopup.querySelector('.popup-item.active');
+  result.popupKeyboardScrolls = !composerPopup.hidden
+    && popupIndex > 0
+    && Boolean(activePopupBtn)
+    && activePopupBtn.offsetTop >= composerPopup.scrollTop
+    && activePopupBtn.offsetTop + activePopupBtn.offsetHeight <= composerPopup.scrollTop + composerPopup.clientHeight + 2;
+  closePopup();
+
+  const railBtns = [...byId('activity-rail').querySelectorAll('.rail-btn')].map((b) => b.id);
+  result.uiCleanupVerified = railBtns.join(',') === 'rail-home,rail-auto,rail-eco,rail-theme'
+    && !workbench.querySelector('.editor-pane')
+    && Boolean(previewPaneEl.querySelector('#editor-pane'))
+    && Boolean(byId('export-chat')?.querySelector('path')?.getAttribute('d')?.startsWith('M8 10V2.5'));
+
+  const evNode = addSystemEvent('已保存并同步更新后的目标与计划给 AI', '1. [●] 测试步骤');
+  result.systemEventNotUserBubble = evNode.classList.contains('system-event') && !evNode.closest('.message.user') && !evNode.classList.contains('user');
+  evNode.remove();
 
   promptInput.value = '';
   refresh();
