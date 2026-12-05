@@ -1,7 +1,7 @@
 {
   "name": "hachimi",
   "productName": "Hachimi",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Open-source community desktop workbench powered by the official Antigravity ACP CLI with zero-server GitHub ecosystem.",
   "license": "MIT",
   "main": "main.cjs",

@@ -6743,6 +6743,10 @@ window.runSmoke = async () => {
   const afterRestore = await window.harness.winMaximize();
   applyWinMaximizedUI(afterRestore);
   result.windowMaximizeToggle = maxClassOk && afterRestore === wasMax && document.body.classList.contains('maximized') === wasMax;
+  result.windowControlsVisible = ['win-min', 'win-max', 'win-close'].every((id) => {
+    const r = byId(id)?.getBoundingClientRect();
+    return Boolean(r && r.width >= 28 && r.height >= 24 && r.left >= 0 && r.right <= window.innerWidth + 1 && r.top >= 0 && r.bottom <= 48);
+  });
   notice('⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1m15s.');
   result.quotaAlertHighlight = !byId('notice').hidden && byId('notice').classList.contains('alert-warn') && byId('notice').textContent.includes('1m15s');
   result.errorPoseOnAlert = byId('character').getAttribute('src').includes('error.webp')
