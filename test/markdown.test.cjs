@@ -121,3 +121,62 @@ test('renderMarkdown upgrades ACP ask_question choice lists into interactive car
   assert.equal(bareLinks.length, 1);
   assert.equal(bareLinks[0].title, 'https://github.com/theVivia/OpenGravity');
 });
+
+test('renderMarkdown keeps ordered list numbering across nested bullets, blank lines, explicit start offsets, and unindented interruptions', () => {
+  const doc = createStubDocument();
+
+  // 1. Nested bullets + blank lines between items must remain one <ol>
+  const nestedRoot = doc.createElement('div');
+  renderMarkdown(nestedRoot, [
+    '1. 第一项',
+    '   - 场景：高频出现',
+    '',
+    '2. 第二项',
+    '   - 场景：安慰对方'
+  ].join('\n'));
+  const nestedOls = nestedRoot.findAll((n) => n.tag === 'ol');
+  assert.equal(nestedOls.length, 1);
+  assert.equal(nestedOls[0].children.length, 2);
+  assert.equal(nestedOls[0].children[0].findAll((n) => n.tag === 'ul').length, 1);
+  assert.equal(nestedOls[0].children[1].findAll((n) => n.tag === 'ul').length, 1);
+
+  // 2. Explicit start offset (3., 4., 5.) after a heading must preserve start=3 in one <ol>
+  const offsetRoot = doc.createElement('div');
+  renderMarkdown(offsetRoot, [
+    '### 2. 喜剧与情绪峰值',
+    '3. 委屈巴巴/撒娇',
+    '   - 场景：求饶',
+    '4. 脸红/羞愤',
+    '   - 场景：反击',
+    '5. 炸毛吐槽/急眼'
+  ].join('\n'));
+  const offsetOls = offsetRoot.findAll((n) => n.tag === 'ol');
+  assert.equal(offsetOls.length, 1);
+  assert.equal(offsetOls[0].start, 3);
+  assert.equal(offsetOls[0].children.length, 3);
+
+  // 3. Unindented bullet interrupting numbered items preserves start=3, 4, 5
+  const interruptedRoot = doc.createElement('div');
+  renderMarkdown(interruptedRoot, [
+    '3. 委屈巴巴',
+    '- 场景：求饶',
+    '4. 脸红',
+    '- 场景：反击',
+    '5. 炸毛'
+  ].join('\n'));
+  const interruptedOls = interruptedRoot.findAll((n) => n.tag === 'ol');
+  assert.equal(interruptedOls.length, 3);
+  assert.deepEqual(interruptedOls.map((ol) => ol.start), [3, 4, 5]);
+
+  // 4. CommonMark all-1. ordered list stays single <ol> without resetting li.value to 1
+  const cmRoot = doc.createElement('div');
+  renderMarkdown(cmRoot, [
+    '1. Alpha',
+    '   - sub A',
+    '1. Beta'
+  ].join('\n'));
+  const cmOls = cmRoot.findAll((n) => n.tag === 'ol');
+  assert.equal(cmOls.length, 1);
+  assert.equal(cmOls[0].children.length, 2);
+  assert.equal(cmOls[0].children[1].value, undefined);
+});

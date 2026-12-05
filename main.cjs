@@ -232,6 +232,29 @@ function reportChoices(entry) {
   emit('config', entry.options, entry.sessionId);
 }
 
+function clampBoundsToWorkArea(bounds) {
+  const raw = bounds || {};
+  const fallback = screen.getPrimaryDisplay()?.workArea || { x: 0, y: 0, width: 1440, height: 900 };
+  const targetDisplay = (Number.isFinite(raw.x) && Number.isFinite(raw.y) && Number.isFinite(raw.width) && Number.isFinite(raw.height))
+    ? (screen.getDisplayMatching({
+        x: Math.round(raw.x),
+        y: Math.round(raw.y),
+        width: Math.max(100, Math.round(raw.width)),
+        height: Math.max(100, Math.round(raw.height))
+      }) || screen.getPrimaryDisplay())
+    : screen.getPrimaryDisplay();
+  const wa = targetDisplay?.workArea || fallback;
+  const minW = Math.min(860, wa.width);
+  const minH = Math.min(580, wa.height);
+  const width = Math.min(Math.max(minW, Math.round(raw.width || 1120)), wa.width);
+  const height = Math.min(Math.max(minH, Math.round(raw.height || 740)), wa.height);
+  const maxX = wa.x + wa.width - width;
+  const maxY = wa.y + wa.height - height;
+  const x = Math.max(wa.x, Math.min(Math.round(Number.isFinite(raw.x) ? raw.x : wa.x + (wa.width - width) / 2), maxX));
+  const y = Math.max(wa.y, Math.min(Math.round(Number.isFinite(raw.y) ? raw.y : wa.y + (wa.height - height) / 2), maxY));
+  return { x, y, width, height };
+}
+
 function getSafeNormalBounds(saved = null) {
   const workArea = screen.getPrimaryDisplay()?.workArea || { x: 0, y: 0, width: 1440, height: 900 };
   const defaultW = Math.min(1320, Math.max(920, workArea.width - 100));
@@ -254,7 +277,7 @@ function getSafeNormalBounds(saved = null) {
     });
     if (visible) { x = saved.x; y = saved.y; }
   }
-  return { x, y, width, height };
+  return clampBoundsToWorkArea({ x, y, width, height });
 }
 
 function isNearWorkArea(bounds) {
@@ -273,20 +296,29 @@ handle('win:maximize', () => {
   }
   if (window.isMaximized()) {
     window.unmaximize();
-    const after = window.getBounds();
-    const wa = (screen.getDisplayMatching(after) || screen.getPrimaryDisplay())?.workArea;
-    if (wa && (after.width >= wa.width - 20 || after.height >= wa.height - 20)) {
-      const target = (lastNormalBounds && !isNearWorkArea(lastNormalBounds))
-        ? lastNormalBounds
-        : getSafeNormalBounds();
-      window.setBounds(target);
+    if (!testing) {
+      setTimeout(() => {
+        if (!window || window.isDestroyed() || window.isMaximized() || window.isMinimized()) return;
+        const after = window.getBounds();
+        const wa = (screen.getDisplayMatching(after) || screen.getPrimaryDisplay())?.workArea;
+        if (wa && (after.width >= wa.width - 20 || after.height >= wa.height - 20 || after.x < wa.x || after.y < wa.y || after.x + after.width > wa.x + wa.width || after.y + after.height > wa.y + wa.height)) {
+          const target = clampBoundsToWorkArea(
+            (lastNormalBounds && !isNearWorkArea(lastNormalBounds)) ? lastNormalBounds : getSafeNormalBounds()
+          );
+          window.setBounds(target);
+        } else {
+          window.setBounds(clampBoundsToWorkArea(after));
+        }
+        void syncWindowViewport(window, { forceNudge: true });
+      }, 45);
     }
   } else {
     const cur = window.getBounds();
     if (!isNearWorkArea(cur) && cur.width >= 860 && cur.height >= 580) {
-      lastNormalBounds = { ...cur };
+      lastNormalBounds = clampBoundsToWorkArea(cur);
     }
     window.maximize();
+    if (!testing) setTimeout(() => void syncWindowViewport(window), 45);
   }
   const maximized = window.isMaximized();
   window.webContents.send('win:state', { maximized });
@@ -1776,6 +1808,49 @@ function applyWindowIdentity(target = window) {
   }
 }
 
+async function syncWindowViewport(target = window, { forceNudge = false } = {}) {
+  if (testing || !target || target.isDestroyed()) return;
+  try {
+    await target.webContents.setVisualZoomLevelLimits(1, 1);
+    target.webContents.setZoomFactor(1);
+  } catch {}
+  try {
+    target.webContents.send('win:state', { maximized: target.isMaximized() });
+  } catch {}
+  if (target.isMaximized() || target.isMinimized() || target.isFullScreen()) return;
+  try {
+    const cur = target.getBounds();
+    const clamped = clampBoundsToWorkArea(cur);
+    if (cur.x !== clamped.x || cur.y !== clamped.y || cur.width !== clamped.width || cur.height !== clamped.height) {
+      target.setBounds(clamped);
+      lastNormalBounds = { ...clamped };
+    }
+    const [cw, ch] = target.getContentSize();
+    const js = await target.webContents.executeJavaScript('({ iw: window.innerWidth, ih: window.innerHeight })').catch(() => null);
+    const desynced = Boolean(js && (Math.abs(js.iw - cw) > 8 || Math.abs(js.ih - ch) > 8));
+    if ((forceNudge || desynced) && cw >= 400 && ch >= 300) {
+      target.setContentSize(cw + 1, ch);
+      target.setContentSize(cw, ch);
+    }
+  } catch {}
+}
+
+function resetWindowLayout() {
+  if (!window || window.isDestroyed()) return;
+  try {
+    if (window.isMinimized()) window.restore();
+    if (window.isFullScreen()) window.setFullScreen(false);
+    if (window.isMaximized()) window.unmaximize();
+    const safe = getSafeNormalBounds(null);
+    lastNormalBounds = { ...safe };
+    window.setBounds(safe);
+    applyWindowIdentity(window);
+    window.show();
+    window.focus();
+    setTimeout(() => void syncWindowViewport(window, { forceNudge: true }), 60);
+  } catch {}
+}
+
 function createTray() {
   if (testing || tray) return;
   tray = new Tray(process.platform === 'win32' ? appIcon : (appIconImage && !appIconImage.isEmpty() ? appIconImage : appIcon));
@@ -1787,9 +1862,11 @@ function createTray() {
     window.show();
     applyWindowIdentity(window);
     window.focus();
+    setTimeout(() => void syncWindowViewport(window), 40);
   };
   const menu = Menu.buildFromTemplate([
     { label: '显示 Hachimi', click: showWindow },
+    { label: '重置窗口位置与大小', click: () => resetWindowLayout() },
     { label: '重启 Hachimi', click: () => restartApp() },
     { type: 'separator' },
     { label: '彻底退出 Hachimi（暂停所有任务）', click: () => quitCompletely() }
@@ -1821,7 +1898,7 @@ async function saveWindowState() {
       lastNormalBounds = { ...cur };
     }
   }
-  const safe = getSafeNormalBounds(lastNormalBounds || (maximized ? window.getNormalBounds() : window.getBounds()));
+  const safe = clampBoundsToWorkArea(lastNormalBounds || (maximized ? window.getNormalBounds() : window.getBounds()));
   try {
     await fs.writeFile(file, JSON.stringify({
       x: safe.x,
@@ -1836,6 +1913,9 @@ async function saveWindowState() {
 if (testing || hasSingleInstanceLock) {
   app.whenReady().then(async () => {
     app.setName('Hachimi');
+    if (process.platform !== 'darwin') {
+      try { Menu.setApplicationMenu(null); } catch {}
+    }
     appIconImage = nativeImage.createFromPath(appIcon);
     electronSession.defaultSession.setPermissionCheckHandler((wc, permission) => (
       permission === 'media' && wc === window?.webContents
@@ -1882,9 +1962,16 @@ if (testing || hasSingleInstanceLock) {
       window.show();
       applyWindowIdentity(window);
       setTimeout(() => applyWindowIdentity(window), 200);
+      setTimeout(() => void syncWindowViewport(window), 80);
     });
-    window.on('show', () => { if (!testing) applyWindowIdentity(window); });
-    window.on('restore', () => { if (!testing) applyWindowIdentity(window); });
+    let viewportSyncTimer = null;
+    const scheduleViewportSync = (forceNudge = false) => {
+      if (testing) return;
+      clearTimeout(viewportSyncTimer);
+      viewportSyncTimer = setTimeout(() => void syncWindowViewport(window, { forceNudge }), 80);
+    };
+    window.on('show', () => { if (!testing) { applyWindowIdentity(window); scheduleViewportSync(false); } });
+    window.on('restore', () => { if (!testing) { applyWindowIdentity(window); scheduleViewportSync(true); } });
     createTray();
     let saveTimer = null;
     const scheduleSaveBounds = () => {
@@ -1894,6 +1981,9 @@ if (testing || hasSingleInstanceLock) {
     window.on('resize', () => {
       if (!window || window.isDestroyed() || window.isMaximized() || window.isMinimized()) return;
       scheduleSaveBounds();
+    });
+    window.on('resized', () => {
+      scheduleViewportSync(false);
     });
     window.on('move', () => {
       if (!window || window.isDestroyed() || window.isMaximized() || window.isMinimized()) return;
@@ -1913,9 +2003,17 @@ if (testing || hasSingleInstanceLock) {
     window.on('unmaximize', () => {
       scheduleSaveBounds();
       window?.webContents.send('win:state', { maximized: false });
+      scheduleViewportSync(true);
+    });
+    screen.on('display-metrics-changed', () => {
+      scheduleViewportSync(true);
     });
     window.webContents.on('did-finish-load', () => {
       if (!window || window.isDestroyed()) return;
+      try {
+        void window.webContents.setVisualZoomLevelLimits(1, 1);
+        window.webContents.setZoomFactor(1);
+      } catch {}
       window.webContents.send('win:state', { maximized: window.isMaximized() });
     });
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));

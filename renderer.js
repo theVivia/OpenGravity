@@ -4560,6 +4560,19 @@ function seedGoalPlan(userText) {
   });
 }
 
+function moveReplyToBottom(articleEl, containerEl, { scroll = false } = {}) {
+  const wrap = articleEl?.closest?.('.message-wrap');
+  if (wrap && containerEl && wrap.parentElement === containerEl && containerEl.lastElementChild !== wrap) {
+    containerEl.append(wrap);
+  }
+  if (scroll && messages) {
+    messages.scrollTop = messages.scrollHeight;
+    requestAnimationFrame(() => {
+      if (messages) messages.scrollTop = messages.scrollHeight;
+    });
+  }
+}
+
 function flushReplyRender() {
   if (replyRaf) {
     cancelAnimationFrame(replyRaf);
@@ -4665,6 +4678,7 @@ function handleBackgroundAcpEvent(slot, type, data) {
       slot.reply.dataset.raw = cleanBg;
       window.renderMarkdown(slot.reply, cleanBg);
       slot.reply.classList.toggle('alert-warning', Boolean(classifySystemAlert(cleanBg)));
+      moveReplyToBottom(slot.reply, slot.stageEl);
     }
     slot.finishStreaming?.();
     return;
@@ -4713,6 +4727,7 @@ function handleBackgroundAcpEvent(slot, type, data) {
         slot.replyRaw = '';
       }
       slot.replyRaw += data.content.text;
+      moveReplyToBottom(slot.reply, slot.stageEl);
       const cleanBg = stripGoalDirectives(slot.replyRaw);
       slot.reply.dataset.raw = cleanBg;
       window.renderMarkdown(slot.reply, cleanBg);
@@ -4800,6 +4815,7 @@ window.harness.subscribe(({ type, data, sessionId }) => {
   if (type === 'turnFinished') {
     finishThinkingIndicator(true);
     flushReplyRender();
+    if (reply) moveReplyToBottom(reply, stack, { scroll: true });
     finishStreaming?.();
   }
   if (type === 'config') renderConfig(data);
@@ -4832,6 +4848,7 @@ window.harness.subscribe(({ type, data, sessionId }) => {
         reply = addMessage('agent');
         replyRaw = '';
       }
+      moveReplyToBottom(reply, stack);
       replyRaw += data.content.text;
       scheduleReplyRender();
       if (busy && !permissions.size) characterState('回复中');
@@ -5299,6 +5316,7 @@ async function dispatchTurn(payload) {
     const isStillActive = current === runThread;
     if (isStillActive) {
       finishThinkingIndicator(true);
+      if (reply) moveReplyToBottom(reply, stack, { scroll: true });
       finishStreaming = null;
       busy = false;
       const rawAssistant = replyRaw || reply?.textContent || '';
@@ -6663,6 +6681,7 @@ window.runSmoke = async () => {
   document.querySelector('.permission button').click();
   await pending;
   await waitFor(() => reply?.textContent === '已收到。审批已处理。' && !permissions.size);
+  const replyAtBottomAfterTools = Boolean(reply && reply.closest('.message-wrap') === stack.lastElementChild);
   await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   const ribbon = document.querySelector('.aurora .ribbon');
   const position = getComputedStyle(ribbon).translate;
@@ -6687,6 +6706,7 @@ window.runSmoke = async () => {
   const portraitFaded = Number(getComputedStyle(portrait).opacity) > 0 && Number(getComputedStyle(portrait).opacity) < 0.3;
   const result = {
     streamed: partial && reply?.textContent === '已收到。审批已处理。',
+    replyAtBottomAfterTools,
     model: byId('configuration').querySelector('select').value,
     tool: stack.querySelector('.tool')?.textContent.includes('完成'),
     permissionCleared: !permissions.size,

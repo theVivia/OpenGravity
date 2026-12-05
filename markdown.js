@@ -336,6 +336,117 @@
     return card;
   }
 
+  function measureIndent(line) {
+    const m = String(line || '').match(/^[ \t]*/);
+    return m ? m[0].replace(/\t/g, '  ').length : 0;
+  }
+
+  function parseListLine(line) {
+    const s = String(line || '');
+    const ulMatch = s.match(/^([ \t]*)([-*+])\s+(.*)$/);
+    if (ulMatch) {
+      return {
+        type: 'ul',
+        indent: ulMatch[1].replace(/\t/g, '  ').length,
+        start: 1,
+        body: ulMatch[3]
+      };
+    }
+    const olMatch = s.match(/^([ \t]*)(\d+)\.\s+(.*)$/);
+    if (olMatch) {
+      return {
+        type: 'ol',
+        indent: olMatch[1].replace(/\t/g, '  ').length,
+        start: parseInt(olMatch[2], 10) || 1,
+        body: olMatch[3]
+      };
+    }
+    return null;
+  }
+
+  function parseListBlock(doc, lines, startIdx, baseIndent, listType) {
+    const listEl = doc.createElement(listType);
+    let firstStart = null;
+    let expectedNum = null;
+    let lastLi = null;
+    let i = startIdx;
+
+    while (i < lines.length) {
+      const cur = lines[i];
+      if (!cur.trim()) {
+        let look = i;
+        while (look < lines.length && !lines[look].trim()) look++;
+        if (look >= lines.length) break;
+        const nextItem = parseListLine(lines[look]);
+        if (nextItem && ((nextItem.indent > baseIndent && lastLi) || (nextItem.indent === baseIndent && nextItem.type === listType))) {
+          i = look;
+          continue;
+        }
+        break;
+      }
+
+      const item = parseListLine(cur);
+      if (!item) {
+        if (
+          lastLi &&
+          measureIndent(cur) > baseIndent &&
+          !/^[ \t]*(?:`{3,}|#{1,4}\s+|>\s?|(?:\*{3,}|-{3,}|_{3,})\s*$)/.test(cur)
+        ) {
+          lastLi.append(doc.createElement('br'), renderInline(doc, cur.trim()));
+          i++;
+          continue;
+        }
+        break;
+      }
+
+      if (item.indent < baseIndent) break;
+      if (item.indent > baseIndent) {
+        if (lastLi) {
+          const sub = parseListBlock(doc, lines, i, item.indent, item.type);
+          lastLi.append(sub.el);
+          i = sub.nextIndex;
+          continue;
+        }
+        break;
+      }
+      if (item.type !== listType) break;
+
+      const li = doc.createElement('li');
+      if (listType === 'ol') {
+        if (firstStart === null) {
+          firstStart = item.start;
+          expectedNum = item.start;
+          if (firstStart !== 1) {
+            listEl.start = firstStart;
+            listEl.setAttribute?.('start', String(firstStart));
+          }
+        } else if (item.start > expectedNum) {
+          li.value = item.start;
+          li.setAttribute?.('value', String(item.start));
+          expectedNum = item.start;
+        }
+        expectedNum++;
+        li.append(renderInline(doc, item.body));
+      } else {
+        const task = item.body.match(/^\[([ xX])\]\s+(.*)$/);
+        if (task) {
+          li.className = 'md-task-item';
+          const box = doc.createElement('span');
+          box.className = 'md-check' + (task[1].toLowerCase() === 'x' ? ' checked' : '');
+          box.textContent = task[1].toLowerCase() === 'x' ? '✓' : '';
+          li.append(box, renderInline(doc, task[2]));
+        } else {
+          li.append(renderInline(doc, item.body));
+        }
+      }
+      listEl.append(li);
+      lastLi = li;
+      i++;
+    }
+
+    return { el: listEl, nextIndex: i };
+  }
+
   function renderMarkdown(container, rawText) {
     const doc = container.ownerDocument || document;
     const text = String(rawText ?? '');
@@ -533,37 +644,11 @@
         continue;
       }
 
-      if (/^\s*[-*+]\s+/.test(line)) {
-        const ul = doc.createElement('ul');
-        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-          const body = lines[i].replace(/^\s*[-*+]\s+/, '');
-          const li = doc.createElement('li');
-          const task = body.match(/^\[([ xX])\]\s+(.*)$/);
-          if (task) {
-            li.className = 'md-task-item';
-            const box = doc.createElement('span');
-            box.className = 'md-check' + (task[1].toLowerCase() === 'x' ? ' checked' : '');
-            box.textContent = task[1].toLowerCase() === 'x' ? '✓' : '';
-            li.append(box, renderInline(doc, task[2]));
-          } else {
-            li.append(renderInline(doc, body));
-          }
-          ul.append(li);
-          i++;
-        }
-        container.append(ul);
-        continue;
-      }
-
-      if (/^\s*\d+\.\s+/.test(line)) {
-        const ol = doc.createElement('ol');
-        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-          const li = doc.createElement('li');
-          li.append(renderInline(doc, lines[i].replace(/^\s*\d+\.\s+/, '')));
-          ol.append(li);
-          i++;
-        }
-        container.append(ol);
+      const firstList = parseListLine(line);
+      if (firstList) {
+        const parsed = parseListBlock(doc, lines, i, firstList.indent, firstList.type);
+        container.append(parsed.el);
+        i = parsed.nextIndex;
         continue;
       }
 
